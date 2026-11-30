@@ -55,7 +55,7 @@
 
     
     <script>
-      window.allureReportOptions = {"id":"awesome","reportName":"Shared Agent Skills – Pull request #118","logo":"","theme":"auto","reportLanguage":"en","createdAt":1795246219400,"reportUuid":"88ee5703-3e9f-4c02-a5f7-4527448f4a6a","groupBy":["epic","feature","story"],"cacheKey":"1795246219400","ci":{"type":"github","detected":true,"repoName":"skills","jobUid":"quokkify/skills_Allure report","jobUrl":"https://github.com/quokkify/skills/actions?query=workflow%3A%22Allure%20report%22","jobName":"quokkify/skills - Allure report","pipelineRunName":"Allure report","pipelineRunUrl":"https://github.com/quokkify/skills/actions/runs/44880358823","jobRunUid":"44880358823","jobRunUrl":"https://github.com/quokkify/skills/actions/runs/44880358823","jobRunName":"generate #362","jobRunBranch":"renovate/actions-setup-node-digest","pullRequestUrl":"https://github.com/quokkify/skills/pull/118","pullRequestName":"Pull request #118","commitSha":"fca3cbdddcd5e05aa340a31772d0527a40c7b258","provider":"github","repository":{"slug":"quokkify/skills","url":"https://github.com/quokkify/skills"},"sourceBranch":"renovate/actions-setup-node-digest","targetBranch":"main","pullRequest":{"id":"118","url":"https://github.com/quokkify/skills/pull/118","title":"Pull request #118"}},"git":{"commit":"b8dafdebb6499f17ba9257cb0244c79c878f2e16"},"runSummary":{"start":1795245948559,"stop":1795246016762,"duration":68203},"runSummaryByEnv":{"default":{"start":1795245948559,"stop":1795246016762,"duration":68203}},"layout":"base","allureVersion":"3.22.1","sections":["charts","timeline"],"defaultSection":""}
+      window.allureReportOptions = {"id":"awesome","reportName":"Shared Agent Skills – Pull request #118","logo":"","theme":"auto","reportLanguage":"en","createdAt":1796047132040,"reportUuid":"79658c35-9f1a-4484-a3ab-2b63bb732168","groupBy":["epic","feature","story"],"cacheKey":"1796047132040","ci":{"type":"github","detected":true,"repoName":"skills","jobUid":"quokkify/skills_Allure report","jobUrl":"https://github.com/quokkify/skills/actions?query=workflow%3A%22Allure%20report%22","jobName":"quokkify/skills - Allure report","pipelineRunName":"Allure report","pipelineRunUrl":"https://github.com/quokkify/skills/actions/runs/46433832308","jobRunUid":"46433832308","jobRunUrl":"https://github.com/quokkify/skills/actions/runs/46433832308","jobRunName":"generate #380","jobRunBranch":"renovate/actions-setup-node-digest","pullRequestUrl":"https://github.com/quokkify/skills/pull/118","pullRequestName":"Pull request #118","commitSha":"5c185ea677bb968317cffc24d9a27237ad252d9e","provider":"github","repository":{"slug":"quokkify/skills","url":"https://github.com/quokkify/skills"},"sourceBranch":"renovate/actions-setup-node-digest","targetBranch":"main","pullRequest":{"id":"118","url":"https://github.com/quokkify/skills/pull/118","title":"Pull request #118"}},"git":{"commit":"113c335f46e2baf02125eefa4eb82c150f426bd9"},"runSummary":{"start":1796047010209,"stop":1796047070903,"duration":60694},"runSummaryByEnv":{"default":{"start":1796047010209,"stop":1796047070903,"duration":60694}},"layout":"base","allureVersion":"3.33.0","sections":["charts","timeline"],"defaultSection":""}
     </script>
 </head>
 <body>
@@ -68,8 +68,9 @@
     <div id="app"></div>
     
     <script>
-      const { origin, pathname } = window.location; 
-      const url = new URL(pathname, origin);
+      const url = new URL(window.location.href);
+      url.search = "";
+      url.hash = "";
       const baseEl = document.createElement("base");
       
       baseEl.href = url.toString();
@@ -80,7 +81,7 @@
     <script>
       window.allure = window.allure || {};
     </script>
-    <script   src="app-1cf27b2f4f66161c2cd6.js"></script>
+    <script   src="app-189f0a86432a713a6a0d.js"></script>
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-LNDJ3J7WT0"></script>
     <script>
         window.dataLayer = window.dataLayer || [];
@@ -88,8 +89,8 @@
         gtag('js', new Date());
         gtag('config', 'G-LNDJ3J7WT0', {
           "report": "awesome",
-          "allureVersion": "3.22.1",
-          "reportUuid": "88ee5703-3e9f-4c02-a5f7-4527448f4a6a",
+          "allureVersion": "3.33.0",
+          "reportUuid": "79658c35-9f1a-4484-a3ab-2b63bb732168",
           "single_file": "false"
         });
     </script>
