@@ -130,6 +130,12 @@ def check(text: str, profile: dict, original: str | None = None) -> dict:
                 name = START_RE.search(block).group(1)
                 failures.append({"code": "marker_block_changed", "detail": f"block '{name}' from the current description is missing or edited"})
 
+        draft_lines = {line.strip() for line in text.splitlines()}
+        for line in original.splitlines():
+            kept = line.strip()
+            if kept and any(pattern.search(kept) for pattern in settings["keep"]) and kept not in draft_lines:
+                failures.append({"code": "kept_line_dropped", "detail": f"kept line from the current description is missing or edited: {kept}"})
+
     lowered = text.lower()
     for term in settings["stop_list"]:
         if term in lowered:
