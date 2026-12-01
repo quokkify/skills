@@ -137,6 +137,23 @@ class RubricTests(unittest.TestCase):
         result = self.m.check(text, self.profile, original)
         self.assertTrue(result["ok"], result)
 
+    def test_kept_line_dropped_fails(self) -> None:
+        original = "Old text.\n\nTracker: [CASE-1](https://tracker.example.com/cases/1)\nCloses SHOP-42\n"
+        result = self.m.check("New short description.\n\nCloses SHOP-42\n", self.profile, original)
+        self.assertFalse(result["ok"])
+        self.assertIn("kept_line_dropped", codes(result["failures"]))
+        self.assertIn("Tracker: [CASE-1]", " ".join(item["detail"] for item in result["failures"]))
+
+    def test_kept_line_moved_passes(self) -> None:
+        original = "Old text.\n\nCloses SHOP-42\n/label ~docs\n"
+        result = self.m.check("New short description.\n\n/label ~docs\nCloses SHOP-42\n", self.profile, original)
+        self.assertTrue(result["ok"], result)
+
+    def test_kept_line_edited_fails(self) -> None:
+        original = "Old text.\n\nCloses SHOP-42\n"
+        result = self.m.check("New short description.\n\nCloses SHOP-43\n", self.profile, original)
+        self.assertIn("kept_line_dropped", codes(result["failures"]))
+
     def test_demo_block_not_counted_in_budget(self) -> None:
         result = self.m.check(fixture("with_demo.md"), self.profile)
         self.assertEqual(result["stats"]["visible_lines"], 1)
