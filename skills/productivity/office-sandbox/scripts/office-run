@@ -3,12 +3,20 @@
 # hardened container. This file is the only place the docker run flags live.
 #
 # Usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]
-#   JOBDIR is mounted read-write at /data, which is also the working directory.
-#   --timeout  seconds, default 300; --memory  docker size, default 768m.
+#   JOBDIR must be a subdirectory of the jobs directory
+#   ${OFFICE_JOBS_DIR:-$HOME/work/office}; it is mounted read-write at /data,
+#   which is also the working directory.
+#   --timeout  seconds, 1..1800, default 300.
+#   --memory   <n>m or <n>g, 64m..2048m, default 768m.
 #   OFFICE_SANDBOX_IMAGE overrides the image.
 # Exit codes: the command's own code; 2 bad arguments or JOBDIR; 3 the image's
 # contract label does not match this launcher; 124 timeout; 125 docker is
-# unavailable or could not start the container; 137 killed, likely out of memory.
+# unavailable, could not start the container, or the watchdog failed;
+# 137 killed, likely out of memory.
+#
+# Known limitation: SIGKILL cannot be trapped. If the launcher itself is
+# SIGKILLed, its watchdog still removes the container at the deadline, but the
+# launcher's state directory ${TMPDIR:-/tmp}/office-run.XXXXXX stays behind.
 set -u
 unset CDPATH
 
@@ -26,6 +34,25 @@ fail() {
 }
 usage() {
   fail 2 "$1; usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]"
+}
+# physical DIR: set $resolved to the canonical path of DIR. The external pwd
+# calls getcwd, which normalises letter case and firmlinks; the trailing dot
+# keeps a newline at the end of a name from being stripped.
+physical() {
+  resolved=$(cd -P -- "$1" && /bin/pwd -P && echo .) || return 1
+  resolved=${resolved%?}
+  resolved=${resolved%?}
+}
+# has_ancestor PATH DIR: true when a proper ancestor of PATH is the same
+# directory as DIR (compared by identity, not by spelling).
+has_ancestor() {
+  a=$1
+  while [ "$a" != / ]; do
+    a=${a%/*}
+    [ -n "$a" ] || a=/
+    if [ "$a" -ef "$2" ]; then return 0; fi
+  done
+  return 1
 }
 
 # Arguments.
@@ -48,17 +75,46 @@ if [ "$#" -eq 0 ] || [ "$1" != -- ]; then usage "missing -- before COMMAND"; fi
 shift
 [ "$#" -ge 1 ] || usage "missing COMMAND"
 case $timeout in
-  '' | 0* | *[!0-9]*) usage "--timeout must be a positive whole number of seconds" ;;
+  '' | 0* | *[!0-9]*) usage "--timeout must be a whole number of seconds from 1 to 1800" ;;
 esac
-case ${memory%[bkmgBKMG]} in
-  '' | 0* | *[!0-9]*) usage "--memory must be a number with an optional b, k, m or g suffix" ;;
+[ "${#timeout}" -le 4 ] && [ "$timeout" -le 1800 ] ||
+  usage "--timeout must be a whole number of seconds from 1 to 1800"
+case $memory in
+  *m) mem_n=${memory%m} mem_k=1 ;;
+  *g) mem_n=${memory%g} mem_k=1024 ;;
+  *) mem_n='' mem_k=1 ;;
 esac
+case $mem_n in
+  '' | 0* | *[!0-9]*) usage "--memory must be <n>m or <n>g from 64m to 2048m" ;;
+esac
+[ "${#mem_n}" -le 4 ] && [ $((mem_n * mem_k)) -ge 64 ] && [ $((mem_n * mem_k)) -le 2048 ] ||
+  usage "--memory must be <n>m or <n>g from 64m to 2048m"
 case $image in
   '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
 esac
 
-# Job directory: an existing directory, not a link, not /, $HOME or a parent
-# of $HOME, and free of characters that change the meaning of --mount.
+# Jobs directory: exists, and is not /, $HOME or a parent of $HOME.
+home=
+if [ -n "${HOME:-}" ] && physical "$HOME" 2>/dev/null; then home=$resolved; fi
+if [ -n "${OFFICE_JOBS_DIR:-}" ]; then
+  root_in=$OFFICE_JOBS_DIR
+elif [ -n "$home" ]; then
+  root_in=$home/work/office
+else
+  usage "neither OFFICE_JOBS_DIR nor HOME is set"
+fi
+[ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
+physical "$root_in" || usage "cannot resolve jobs directory $root_in"
+root=$resolved
+[ ! "$root" -ef / ] || usage "jobs directory must not be /"
+if [ -n "$home" ]; then
+  if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
+    usage "jobs directory must not be \$HOME or a parent of \$HOME"
+  fi
+fi
+
+# Job directory: an existing directory, not a link, strictly inside the jobs
+# directory after resolution, and free of characters that change --mount.
 path=$jobdir
 while :; do
   case $path in
@@ -68,18 +124,13 @@ while :; do
 done
 [ ! -L "$path" ] || usage "JOBDIR must not be a symbolic link"
 [ -d "$path" ] || usage "JOBDIR is not an existing directory"
-# The trailing dot keeps a newline at the end of the name from being stripped.
-dir=$(cd -P -- "$path" && pwd -P && echo .) || usage "cannot resolve JOBDIR"
-dir=${dir%?}
-dir=${dir%?}
+physical "$path" || usage "cannot resolve JOBDIR"
+dir=$resolved
 case $dir in
   *,* | *'"'* | *"$nl"*) usage "JOBDIR must not contain a comma, a double quote or a newline" ;;
-  /) usage "JOBDIR must not be /" ;;
 esac
-home=$(cd -P -- "${HOME:-/}" 2>/dev/null && pwd -P) || home=
-case $home/ in
-  "$dir"/*) usage "JOBDIR must not be \$HOME or a parent of \$HOME" ;;
-esac
+[ ! "$dir" -ef "$root" ] || usage "JOBDIR must be a subdirectory of the jobs directory $root, not the jobs directory itself"
+has_ancestor "$dir" "$root" || usage "JOBDIR must be a subdirectory of the jobs directory $root"
 
 # Image: present locally (pulled once if absent) with the expected contract.
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
@@ -94,30 +145,39 @@ found=$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }}" --
   fail 3 "image contract '$found' does not match launcher contract '$CONTRACT': the image and the skill are incompatible, update whichever is older"
 
 # Run. The container has a unique name so the watchdog and the traps can only
-# ever kill this run's container.
+# ever remove this run's container. Traps go in before any state exists;
+# $name stays set until the run has finished, so an interrupted launcher
+# always removes the container.
 uid=$(id -u) || fail 125 "cannot determine the caller's uid"
 gid=$(id -g) || fail 125 "cannot determine the caller's gid"
 name=office-run-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
-state=$(mktemp -d "${TMPDIR:-/tmp}/office-run.XXXXXX") || fail 125 "cannot create a temporary directory"
-marker=$state/timed-out
+state=
 cid=
 wid=
 # shellcheck disable=SC2329 # called by the EXIT trap
 cleanup() {
   if [ -n "$wid" ]; then kill "$wid" 2>/dev/null; fi
-  if [ -n "$cid" ]; then
+  if [ -n "$name" ]; then
+    # A signal between "docker run &" and "cid=$!" leaves cid empty; $! is
+    # then the docker client, because it is the only background job so far.
+    [ -n "$cid" ] || cid=${!:-}
     docker rm -f "$name" >/dev/null 2>&1
-    kill -KILL "$cid" 2>/dev/null
-    wait "$cid" 2>/dev/null
+    if [ -n "$cid" ]; then
+      kill -KILL "$cid" 2>/dev/null
+      wait "$cid" 2>/dev/null
+    fi
     docker rm -f "$name" >/dev/null 2>&1
   fi
-  rm -f -- "$marker"
-  rmdir -- "$state" 2>/dev/null
+  if [ -n "$state" ]; then
+    rm -f -- "$state/timed-out" "$state/watchdog-failed"
+    rmdir -- "$state" 2>/dev/null
+  fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+state=$(mktemp -d "${TMPDIR:-/tmp}/office-run.XXXXXX") || fail 125 "cannot create a temporary directory"
 
 docker run --rm --init --pull never --network none --read-only --tmpfs /tmp \
   --cap-drop ALL --security-opt no-new-privileges \
@@ -127,25 +187,30 @@ docker run --rm --init --pull never --network none --read-only --tmpfs /tmp \
   --name "$name" -- "$image" "$@" &
 cid=$!
 
-# The watchdog runs outside the container: after the timeout it leaves a
-# marker and kills the container by name.
+# The watchdog runs outside the container. At the deadline (or if its timer
+# fails) it leaves a marker and keeps removing the container by name until
+# the docker client is gone, so a container created late is still removed.
 (
   sleep "$timeout" &
   sid=$!
   trap 'kill "$sid" 2>/dev/null; exit 0' TERM
-  wait "$sid" || exit 0
-  : >"$marker"
-  docker kill "$name" >/dev/null 2>&1
+  if wait "$sid"; then : >"$state/timed-out"; else : >"$state/watchdog-failed"; fi
+  while kill -0 "$cid" 2>/dev/null; do
+    docker rm -f "$name" >/dev/null 2>&1
+    sleep 1
+  done
 ) &
 wid=$!
 
 wait "$cid"
 rc=$?
 cid=
+name=
 kill "$wid" 2>/dev/null
 wait "$wid" 2>/dev/null
 wid=
 
-[ ! -e "$marker" ] || fail 124 "timed out after ${timeout}s"
+[ ! -e "$state/watchdog-failed" ] || fail 125 "the timeout watchdog failed, the run was stopped"
+[ ! -e "$state/timed-out" ] || fail 124 "timed out after ${timeout}s"
 [ "$rc" -ne 137 ] || fail 137 "killed, likely out of memory ($memory)"
 exit "$rc"

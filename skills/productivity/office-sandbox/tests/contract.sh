@@ -14,8 +14,11 @@ probe_image=office-run-contract-probe:$$
 bad_host=unix:///nonexistent
 failures=0
 
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/office-contract.XXXXXX") || exit 1
-scratch=$(cd -P -- "$scratch" && pwd -P) || exit 1
+# The scratch area sits under $HOME so that a jobs directory wrongly accepted
+# as $HOME (or a parent of it) would let a run through, and the rows that
+# forbid it can tell the difference.
+scratch=$(mktemp -d "$HOME/.office-contract.XXXXXX") || exit 1
+scratch=$(cd -P -- "$scratch" && /bin/pwd -P) || exit 1
 cleanup() {
   docker rmi -f "$probe_image" >/dev/null 2>&1
   rm -rf -- "$scratch"
@@ -24,10 +27,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-job=$scratch/job
+jobs=$scratch/jobs
+OFFICE_JOBS_DIR=$jobs
+export OFFICE_JOBS_DIR
+job=$jobs/job
+outside=$scratch/outside
 out=$scratch/out
 err=$scratch/err
-mkdir "$job" || exit 1
+mkdir "$jobs" "$job" "$outside" || exit 1
 
 pass() { printf 'ok   %s\n' "$1"; }
 fail() {
@@ -59,6 +66,8 @@ no_container() {
   [ -z "$(docker ps -aq --filter "name=office-run-$1-")" ]
 }
 is_linux() { [ "$(uname -s)" = Linux ]; }
+skip() { printf 'SKIP %s\n' "$1"; }
+upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 
 # 1. The image passes its own self-test.
 launch "$job" -- office-selftest
@@ -103,13 +112,57 @@ launch --memory 64m "$job" -- python -c "b=bytearray(300<<20)"
 memory_ok() { [ "$rc" = 137 ] && grep -q 'out of memory' "$err"; }
 check 'allocation beyond --memory gives 137' memory_ok
 
-# 8. Unsafe or invalid job directories are refused before docker is touched.
-ln -s "$job" "$scratch/link"
-mkdir "$scratch/a,b"
-for bad in / "$HOME" "$HOME/." "$(dirname -- "$HOME")" "$scratch/link" \
-  "$scratch/missing" "$scratch/a,b"; do
+# 7b. The same timeout holds when it fires around container start-up.
+for attempt in 1 2 3; do
+  start=$(date +%s)
+  launch --timeout 1 "$job" -- sleep 30
+  elapsed=$(($(date +%s) - start))
+  early_ok() { [ "$rc" = 124 ] && [ "$elapsed" -lt 10 ] && no_container "$pid"; }
+  check "--timeout 1 gives 124 within 10s (attempt $attempt)" early_ok
+done
+
+# 8. Job directories outside the jobs directory, or unsafe, are refused
+# before docker is touched: an unreachable daemon would give 125 instead.
+ln -s "$job" "$jobs/link"
+mkdir "$jobs/a,b" "$outside/sub"
+ln -s "$outside" "$job/escape"
+for bad in / "$HOME" "$HOME/." "$(dirname -- "$HOME")" "$jobs/link" \
+  "$jobs/missing" "$jobs/a,b" "$jobs" "$jobs/." "$outside" "$job/escape/sub"; do
   launch_nodocker "$bad" -- true
   check "JOBDIR '$bad' is refused with 2" [ "$rc" = 2 ]
+done
+for root in "$HOME" / "$(dirname -- "$HOME")"; do
+  OFFICE_JOBS_DIR=$root DOCKER_HOST=$bad_host sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  rc=$?
+  check "OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
+done
+
+# 8b. Case variants name the same directory on a case-insensitive filesystem.
+home_up=$(upper "$HOME")
+if [ "$home_up" != "$HOME" ] && [ -d "$home_up" ] && [ "$home_up" -ef "$HOME" ]; then
+  parent_up=$(upper "$(dirname -- "$HOME")")
+  for bad in "$home_up" "$parent_up"; do
+    launch_nodocker "$bad" -- true
+    check "case variant JOBDIR '$bad' is refused with 2" [ "$rc" = 2 ]
+  done
+  # JOBDIR spelled the same way, so only an identity check refuses it.
+  OFFICE_JOBS_DIR=$home_up DOCKER_HOST=$bad_host sh "$launcher" "$(upper "$job")" -- true >"$out" 2>"$err"
+  rc=$?
+  check "case variant OFFICE_JOBS_DIR '$home_up' is refused with 2" [ "$rc" = 2 ]
+  mkdir "$jobs/casejob"
+  launch "$(upper "$jobs/casejob")" -- touch /data/out.txt
+  case_ok() { [ "$rc" = 0 ] && [ -f "$jobs/casejob/out.txt" ]; }
+  check 'case variant of a valid JOBDIR works' case_ok
+else
+  skip "case-variant rows: the filesystem holding $HOME is case-sensitive"
+fi
+
+# 8c. --timeout and --memory are bounded.
+for bad in '--timeout 0' '--timeout 1801' '--timeout 5x' \
+  '--memory 100g' '--memory 32m' '--memory 768'; do
+  # shellcheck disable=SC2086 # split the option from its value on purpose
+  launch_nodocker $bad "$job" -- true
+  check "'$bad' is refused with 2" [ "$rc" = 2 ]
 done
 
 # 9. The separator is mandatory.
@@ -117,7 +170,7 @@ launch_nodocker "$job" true
 check 'missing -- is refused with 2' [ "$rc" = 2 ]
 
 # 10. Spaces and non-ASCII characters in JOBDIR work.
-odd=$scratch/'job с пробелом'
+odd=$jobs/'job с пробелом'
 mkdir "$odd"
 launch "$odd" -- touch /data/out.txt
 odd_ok() { [ "$rc" = 0 ] && [ -f "$odd/out.txt" ]; }
@@ -149,25 +202,41 @@ if printf 'FROM %s\nLABEL %s=999\n' "$image" "$label" |
 fi
 check 'contract label mismatch gives 3' [ "$rc" = 3 ]
 
-# 14. SIGTERM to the launcher removes its container within 5 seconds.
-sh "$launcher" "$job" -- sleep 60 >/dev/null 2>"$err" &
-pid=$!
-i=0
-while no_container "$pid" && kill -0 "$pid" 2>/dev/null && [ "$i" -lt 30 ]; do
-  sleep 1
-  i=$((i + 1))
+# 14. A signal to the launcher removes its container within 5 seconds.
+# A background job of a script starts with SIGINT ignored and cannot trap it,
+# so the SIGINT row needs job control (its own process group). dash enables
+# job control only with a terminal; without one the row is skipped visibly.
+for sig in TERM INT HUP; do
+  if [ "$sig" = INT ]; then
+    set -m 2>/dev/null
+    case $- in
+      *m*) ;;
+      *)
+        skip 'SIGINT row: this shell cannot enable job control here (no terminal)'
+        continue
+        ;;
+    esac
+  fi
+  sh "$launcher" "$job" -- sleep 60 >/dev/null 2>"$err" &
+  pid=$!
+  set +m
+  i=0
+  while no_container "$pid" && kill -0 "$pid" 2>/dev/null && [ "$i" -lt 30 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  rc=started
+  no_container "$pid" && rc=never-started
+  kill -"$sig" "$pid" 2>/dev/null
+  i=0
+  while ! no_container "$pid" && [ "$i" -lt 5 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  signal_ok() { [ "$rc" = started ] && no_container "$pid"; }
+  check "SIG$sig removes the container within 5s" signal_ok
+  wait "$pid"
 done
-rc=started
-no_container "$pid" && rc=never-started
-kill -TERM "$pid" 2>/dev/null
-i=0
-while ! no_container "$pid" && [ "$i" -lt 5 ]; do
-  sleep 1
-  i=$((i + 1))
-done
-term_ok() { [ "$rc" = started ] && no_container "$pid"; }
-check 'SIGTERM removes the container within 5s' term_ok
-wait "$pid"
 
 if [ "$failures" -gt 0 ]; then
   printf '%s check(s) failed\n' "$failures"
