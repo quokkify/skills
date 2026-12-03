@@ -3,7 +3,7 @@
 # hardened container. This file is the only place the docker run flags live.
 #
 # Usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]
-#   JOBDIR must be a subdirectory of the jobs directory
+#   JOBDIR must be a directory directly inside the jobs directory
 #   ${OFFICE_JOBS_DIR:-$HOME/work/office}; it is mounted read-write at /data,
 #   which is also the working directory.
 #   --timeout  seconds, 1..1800, default 300.
@@ -93,28 +93,39 @@ case $image in
   '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
 esac
 
-# Jobs directory: exists, and is not /, $HOME or a parent of $HOME.
-home=
-if [ -n "${HOME:-}" ] && physical "$HOME" 2>/dev/null; then home=$resolved; fi
-if [ -n "${OFFICE_JOBS_DIR:-}" ]; then
-  root_in=$OFFICE_JOBS_DIR
-elif [ -n "$home" ]; then
-  root_in=$home/work/office
-else
-  usage "neither OFFICE_JOBS_DIR nor HOME is set"
+# Home directories: $HOME must resolve (fail closed), and the account
+# database's home is checked as well, so a wrong $HOME cannot expose the
+# real one. Without getent or dscl the account home is $HOME alone.
+[ -n "${HOME:-}" ] || usage "HOME is not set"
+physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
+home=$resolved
+acct=
+if command -v getent >/dev/null 2>&1; then
+  acct=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
 fi
+if [ -z "$acct" ] && command -v dscl >/dev/null 2>&1; then
+  acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null)
+  acct=${acct#NFSHomeDirectory:}
+  acct=${acct#"${acct%%[! "$nl"]*}"}
+fi
+acct_home=$home
+if [ -n "$acct" ] && physical "$acct" 2>/dev/null; then acct_home=$resolved; fi
+
+# Jobs directory: exists, and is not /, nor either home or a parent of it.
+root_in=${OFFICE_JOBS_DIR:-$home/work/office}
 [ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
 physical "$root_in" || usage "cannot resolve jobs directory $root_in"
 root=$resolved
 [ ! "$root" -ef / ] || usage "jobs directory must not be /"
-if [ -n "$home" ]; then
-  if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
-    usage "jobs directory must not be \$HOME or a parent of \$HOME"
+for h in "$home" "$acct_home"; do
+  if [ "$root" -ef "$h" ] || has_ancestor "$h" "$root"; then
+    usage "jobs directory must not be the home directory $h or a parent of it"
   fi
-fi
+done
 
-# Job directory: an existing directory, not a link, strictly inside the jobs
-# directory after resolution, and free of characters that change --mount.
+# Job directory: an existing directory, not a link, directly inside the jobs
+# directory after resolution (so no part of its path is writable from inside
+# another job's container), and free of characters that change --mount.
 path=$jobdir
 while :; do
   case $path in
@@ -129,8 +140,9 @@ dir=$resolved
 case $dir in
   *,* | *'"'* | *"$nl"*) usage "JOBDIR must not contain a comma, a double quote or a newline" ;;
 esac
-[ ! "$dir" -ef "$root" ] || usage "JOBDIR must be a subdirectory of the jobs directory $root, not the jobs directory itself"
-has_ancestor "$dir" "$root" || usage "JOBDIR must be a subdirectory of the jobs directory $root"
+parent=${dir%/*}
+[ -n "$parent" ] || parent=/
+[ "$parent" -ef "$root" ] || usage "JOBDIR must be a directory directly inside the jobs directory $root"
 
 # Image: present locally (pulled once if absent) with the expected contract.
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
@@ -204,8 +216,8 @@ wid=$!
 
 wait "$cid"
 rc=$?
-cid=
 name=
+cid=
 kill "$wid" 2>/dev/null
 wait "$wid" 2>/dev/null
 wid=

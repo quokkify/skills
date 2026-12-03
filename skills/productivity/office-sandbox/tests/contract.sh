@@ -17,15 +17,22 @@ failures=0
 # The scratch area sits under $HOME so that a jobs directory wrongly accepted
 # as $HOME (or a parent of it) would let a run through, and the rows that
 # forbid it can tell the difference.
-scratch=$(mktemp -d "$HOME/.office-contract.XXXXXX") || exit 1
-scratch=$(cd -P -- "$scratch" && /bin/pwd -P) || exit 1
+# Traps go in first; cleanup removes only a directory that mktemp created
+# with the expected prefix, and may run more than once.
+tmp=
 cleanup() {
   docker rmi -f "$probe_image" >/dev/null 2>&1
-  rm -rf -- "$scratch"
+  case $tmp in
+    "$HOME"/.office-contract.?*) rm -rf -- "$tmp" ;;
+  esac
+  tmp=
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+tmp=$(mktemp -d "$HOME/.office-contract.XXXXXX") || exit 1
+scratch=$(cd -P -- "$tmp" && /bin/pwd -P) || exit 1
 
 jobs=$scratch/jobs
 OFFICE_JOBS_DIR=$jobs
@@ -60,6 +67,12 @@ launch() {
 # any attempt to start a container fails with 125 instead of running.
 launch_nodocker() {
   DOCKER_HOST=$bad_host sh "$launcher" "$@" >"$out" 2>"$err"
+  rc=$?
+}
+# env_nodocker VAR=VALUE... sh "$launcher" ARGS...: the same through env(1),
+# for rows that change other variables (HOME, OFFICE_JOBS_DIR).
+env_nodocker() {
+  env DOCKER_HOST="$bad_host" "$@" >"$out" 2>"$err"
   rc=$?
 }
 no_container() {
@@ -124,18 +137,43 @@ done
 # 8. Job directories outside the jobs directory, or unsafe, are refused
 # before docker is touched: an unreachable daemon would give 125 instead.
 ln -s "$job" "$jobs/link"
-mkdir "$jobs/a,b" "$outside/sub"
+mkdir -p "$jobs/a,b" "$outside/sub" "$jobs/a/b"
 ln -s "$outside" "$job/escape"
 for bad in / "$HOME" "$HOME/." "$(dirname -- "$HOME")" "$jobs/link" \
-  "$jobs/missing" "$jobs/a,b" "$jobs" "$jobs/." "$outside" "$job/escape/sub"; do
+  "$jobs/missing" "$jobs/a,b" "$jobs" "$jobs/." "$outside" "$job/escape/sub" \
+  "$jobs/a/b"; do
   launch_nodocker "$bad" -- true
   check "JOBDIR '$bad' is refused with 2" [ "$rc" = 2 ]
 done
-for root in "$HOME" / "$(dirname -- "$HOME")"; do
-  OFFICE_JOBS_DIR=$root DOCKER_HOST=$bad_host sh "$launcher" "$job" -- true >"$out" 2>"$err"
-  rc=$?
+# Each forbidden jobs directory is paired with one of its direct children,
+# so only the jobs-directory rule can refuse the run.
+top=/$(printf '%s' "$scratch" | cut -d/ -f2)
+for pair in "$HOME|$scratch" "/|$top" "$(dirname -- "$HOME")|$HOME"; do
+  root=${pair%%|*}
+  env_nodocker OFFICE_JOBS_DIR="$root" sh "$launcher" "${pair#*|}" -- true
   check "OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
 done
+
+# 8a. A wrong HOME fails closed, and the account database's home is guarded
+# even when HOME points elsewhere (/tmp: outside the real home, so only the
+# account-database check can refuse these rows).
+env_nodocker HOME=/nonexistent sh "$launcher" "$job" -- true
+check 'HOME=/nonexistent is refused with 2' [ "$rc" = 2 ]
+acct=
+if command -v getent >/dev/null 2>&1; then
+  acct=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+fi
+if [ -z "$acct" ] && command -v dscl >/dev/null 2>&1; then
+  acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: *//p')
+fi
+if [ -n "$acct" ] && [ "$acct" -ef "$HOME" ]; then
+  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$HOME" sh "$launcher" "$scratch" -- true
+  check 'unrelated HOME, jobs directory = real home: refused with 2' [ "$rc" = 2 ]
+  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$(dirname -- "$HOME")" sh "$launcher" "$HOME" -- true
+  check 'unrelated HOME, jobs directory = parent of real home: refused with 2' [ "$rc" = 2 ]
+else
+  skip 'account-database rows: no getent/dscl home matching HOME here'
+fi
 
 # 8b. Case variants name the same directory on a case-insensitive filesystem.
 home_up=$(upper "$HOME")
@@ -146,8 +184,7 @@ if [ "$home_up" != "$HOME" ] && [ -d "$home_up" ] && [ "$home_up" -ef "$HOME" ];
     check "case variant JOBDIR '$bad' is refused with 2" [ "$rc" = 2 ]
   done
   # JOBDIR spelled the same way, so only an identity check refuses it.
-  OFFICE_JOBS_DIR=$home_up DOCKER_HOST=$bad_host sh "$launcher" "$(upper "$job")" -- true >"$out" 2>"$err"
-  rc=$?
+  env_nodocker OFFICE_JOBS_DIR="$home_up" sh "$launcher" "$(upper "$scratch")" -- true
   check "case variant OFFICE_JOBS_DIR '$home_up' is refused with 2" [ "$rc" = 2 ]
   mkdir "$jobs/casejob"
   launch "$(upper "$jobs/casejob")" -- touch /data/out.txt
