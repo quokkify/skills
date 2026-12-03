@@ -1,0 +1,151 @@
+#!/bin/sh
+# office-run: run one command over an office job directory inside a disposable,
+# hardened container. This file is the only place the docker run flags live.
+#
+# Usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]
+#   JOBDIR is mounted read-write at /data, which is also the working directory.
+#   --timeout  seconds, default 300; --memory  docker size, default 768m.
+#   OFFICE_SANDBOX_IMAGE overrides the image.
+# Exit codes: the command's own code; 2 bad arguments or JOBDIR; 3 the image's
+# contract label does not match this launcher; 124 timeout; 125 docker is
+# unavailable or could not start the container; 137 killed, likely out of memory.
+set -u
+unset CDPATH
+
+CONTRACT=1
+LABEL=org.quokkify.office-sandbox.contract
+image=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
+timeout=300
+memory=768m
+nl='
+'
+
+fail() {
+  printf 'office-run: %s\n' "$2" >&2
+  exit "$1"
+}
+usage() {
+  fail 2 "$1; usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]"
+}
+
+# Arguments.
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --timeout | --memory)
+      [ "$#" -ge 2 ] || usage "missing value for $1"
+      if [ "$1" = --timeout ]; then timeout=$2; else memory=$2; fi
+      shift 2
+      ;;
+    --) usage "missing JOBDIR" ;;
+    -*) usage "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+[ "$#" -ge 1 ] || usage "missing JOBDIR"
+jobdir=$1
+shift
+if [ "$#" -eq 0 ] || [ "$1" != -- ]; then usage "missing -- before COMMAND"; fi
+shift
+[ "$#" -ge 1 ] || usage "missing COMMAND"
+case $timeout in
+  '' | 0* | *[!0-9]*) usage "--timeout must be a positive whole number of seconds" ;;
+esac
+case ${memory%[bkmgBKMG]} in
+  '' | 0* | *[!0-9]*) usage "--memory must be a number with an optional b, k, m or g suffix" ;;
+esac
+case $image in
+  '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
+esac
+
+# Job directory: an existing directory, not a link, not /, $HOME or a parent
+# of $HOME, and free of characters that change the meaning of --mount.
+path=$jobdir
+while :; do
+  case $path in
+    ?*/) path=${path%/} ;;
+    *) break ;;
+  esac
+done
+[ ! -L "$path" ] || usage "JOBDIR must not be a symbolic link"
+[ -d "$path" ] || usage "JOBDIR is not an existing directory"
+# The trailing dot keeps a newline at the end of the name from being stripped.
+dir=$(cd -P -- "$path" && pwd -P && echo .) || usage "cannot resolve JOBDIR"
+dir=${dir%?}
+dir=${dir%?}
+case $dir in
+  *,* | *'"'* | *"$nl"*) usage "JOBDIR must not contain a comma, a double quote or a newline" ;;
+  /) usage "JOBDIR must not be /" ;;
+esac
+home=$(cd -P -- "${HOME:-/}" 2>/dev/null && pwd -P) || home=
+case $home/ in
+  "$dir"/*) usage "JOBDIR must not be \$HOME or a parent of \$HOME" ;;
+esac
+
+# Image: present locally (pulled once if absent) with the expected contract.
+docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
+  fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
+if ! docker image inspect -- "$image" >/dev/null 2>&1; then
+  printf 'office-run: image %s is not present locally, pulling it\n' "$image" >&2
+  docker pull -q -- "$image" >&2 || fail 125 "could not pull $image"
+fi
+found=$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }}" -- "$image" 2>/dev/null) ||
+  fail 125 "could not inspect $image"
+[ "$found" = "$CONTRACT" ] ||
+  fail 3 "image contract '$found' does not match launcher contract '$CONTRACT': the image and the skill are incompatible, update whichever is older"
+
+# Run. The container has a unique name so the watchdog and the traps can only
+# ever kill this run's container.
+uid=$(id -u) || fail 125 "cannot determine the caller's uid"
+gid=$(id -g) || fail 125 "cannot determine the caller's gid"
+name=office-run-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
+state=$(mktemp -d "${TMPDIR:-/tmp}/office-run.XXXXXX") || fail 125 "cannot create a temporary directory"
+marker=$state/timed-out
+cid=
+wid=
+# shellcheck disable=SC2329 # called by the EXIT trap
+cleanup() {
+  if [ -n "$wid" ]; then kill "$wid" 2>/dev/null; fi
+  if [ -n "$cid" ]; then
+    docker rm -f "$name" >/dev/null 2>&1
+    kill -KILL "$cid" 2>/dev/null
+    wait "$cid" 2>/dev/null
+    docker rm -f "$name" >/dev/null 2>&1
+  fi
+  rm -f -- "$marker"
+  rmdir -- "$state" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+docker run --rm --init --pull never --network none --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --memory "$memory" --memory-swap "$memory" --pids-limit 256 --cpus 1 \
+  --user "$uid:$gid" -e HOME=/tmp \
+  --mount "type=bind,src=$dir,dst=/data" -w /data \
+  --name "$name" -- "$image" "$@" &
+cid=$!
+
+# The watchdog runs outside the container: after the timeout it leaves a
+# marker and kills the container by name.
+(
+  sleep "$timeout" &
+  sid=$!
+  trap 'kill "$sid" 2>/dev/null; exit 0' TERM
+  wait "$sid" || exit 0
+  : >"$marker"
+  docker kill "$name" >/dev/null 2>&1
+) &
+wid=$!
+
+wait "$cid"
+rc=$?
+cid=
+kill "$wid" 2>/dev/null
+wait "$wid" 2>/dev/null
+wid=
+
+[ ! -e "$marker" ] || fail 124 "timed out after ${timeout}s"
+[ "$rc" -ne 137 ] || fail 137 "killed, likely out of memory ($memory)"
+exit "$rc"
