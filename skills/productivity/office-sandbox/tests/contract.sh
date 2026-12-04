@@ -1,6 +1,7 @@
 #!/bin/sh
-# Contract test for office-run: runs the real launcher against the real docker
-# daemon and checks isolation behaviour, never the text of the docker flags.
+# Contract test for office-run and office-extend: runs the real scripts against
+# the real docker daemon and checks behaviour, never the text of the docker
+# flags. The office-extend rows build images and need network for the build.
 # Usage: OFFICE_SANDBOX_IMAGE=<image> sh tests/contract.sh
 # The image defaults to the launcher's own default. Exit status: 0 when every
 # check passes, 1 otherwise.
@@ -8,11 +9,14 @@ set -u
 
 here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
 launcher=$here/../scripts/office-run
+extender=$here/../scripts/office-extend
 image=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
 label=org.quokkify.office-sandbox.contract
 probe_image=office-run-contract-probe:$$
 bad_host=unix:///nonexistent
 failures=0
+nl='
+'
 
 # The scratch area sits under $HOME so that a jobs directory wrongly accepted
 # as $HOME (or a parent of it) would let a run through, and the rows that
@@ -20,8 +24,17 @@ failures=0
 # Traps go in first; cleanup removes only a directory that mktemp created
 # with the expected prefix, and may run more than once.
 tmp=
+# remove_local_tags: remove the office-extend test images (names t<digit>...)
+# and any temporary tags of them.
+remove_local_tags() {
+  docker image ls --format '{{.Repository}}:{{.Tag}}' office-sandbox-local |
+    grep '^office-sandbox-local:t[0-9]' | while read -r ref; do
+    docker rmi "$ref" >/dev/null 2>&1
+  done
+}
 cleanup() {
   docker rmi -f "$probe_image" >/dev/null 2>&1
+  remove_local_tags
   case $tmp in
     "$HOME"/.office-contract.?*) rm -rf -- "$tmp" ;;
   esac
@@ -274,6 +287,118 @@ for sig in TERM INT HUP; do
   check "SIG$sig removes the container within 5s" signal_ok
   wait "$pid"
 done
+
+# 15. office-extend builds office-sandbox-local:<NAME> from named packages
+# only. Its scratch directories go to a private TMPDIR so leftovers show.
+extend() {
+  sh "$extender" "$@" >"$out" 2>"$err"
+  rc=$?
+}
+extend_nodocker() {
+  DOCKER_HOST=$bad_host sh "$extender" "$@" >"$out" 2>"$err"
+  rc=$?
+}
+local_tags() {
+  docker image ls --format '{{.Repository}}:{{.Tag}}' office-sandbox-local |
+    grep '^office-sandbox-local:t[0-9]' | sort
+}
+image_id() { docker image inspect --format '{{.Id}}' -- "$1" 2>/dev/null; }
+# no_leftovers TAGS: no scratch directory remains and the test tags are TAGS.
+no_leftovers() {
+  for f in "$jobs"/office-extend.* "$tmpdir"/* "$tmpdir"/.[!.]*; do
+    if [ -e "$f" ]; then return 1; fi
+  done
+  [ "$(local_tags)" = "$1" ]
+}
+tmpdir=$scratch/tmpdir
+mkdir "$tmpdir" || exit 1
+TMPDIR=$tmpdir
+export TMPDIR
+t12=$(printf '%s\n' office-sandbox-local:t1 office-sandbox-local:t2)
+
+# 15a. Anything but a valid NAME, package SPECs and base image is refused
+# before docker is touched (an unreachable daemon would give 125 instead).
+# shellcheck disable=SC2016 # '$(id)' is meant literally
+for bad in 'pip:tabulate' 'apt:file;id' 'apt:-o' 'pip:https://example.org/x.whl' \
+  'curl:x' 'apt:' 'pip:==1' 'pip:a==' 'pip:a==1==2' 'pip:a==-1' 'apt:a b' \
+  'apt:a/b' 'apt:a=1' 'pip:a==1;b' 'pip:a[x]==1' 'apt:$(id)' "apt:a${nl}RUN id"; do
+  extend_nodocker t3 "$bad"
+  check "SPEC '$bad' is refused with 2" [ "$rc" = 2 ]
+done
+for bad in T1 ../x -x '' "$(printf '%042d' 0)"; do
+  extend_nodocker "$bad" apt:file
+  check "NAME '$bad' is refused with 2" [ "$rc" = 2 ]
+done
+extend_nodocker t3
+check 'no SPEC is refused with 2' [ "$rc" = 2 ]
+for bad in -x "x${nl}RUN id" 'x AS y' office-sandbox-local:t3; do
+  env_nodocker OFFICE_SANDBOX_IMAGE="$bad" sh "$extender" t3 apt:file
+  check "base image '$bad' is refused with 2" [ "$rc" = 2 ]
+done
+env_nodocker OFFICE_JOBS_DIR="$scratch/missing" sh "$extender" t3 apt:file
+check 'missing jobs directory is refused with 2' [ "$rc" = 2 ]
+rc=-
+check 'refused calls created no image' no_leftovers ''
+
+# 15b. An apt package and a pinned pip package are added; the result runs
+# under office-run (contract label inherited, so not 3), not as root.
+extend t1 apt:file
+ext_ok() { [ "$rc" = 0 ] && [ "$(cat "$out")" = office-sandbox-local:t1 ]; }
+check 'office-extend t1 apt:file prints exactly the image' ext_ok
+OFFICE_SANDBOX_IMAGE=office-sandbox-local:t1 launch "$job" -- file --version
+check 'file --version runs in office-sandbox-local:t1' [ "$rc" = 0 ]
+OFFICE_SANDBOX_IMAGE=office-sandbox-local:t1 launch "$job" -- id -u
+check 'office-sandbox-local:t1 does not run as root' uid_ok
+extend t2 pip:tabulate==0.9.0
+check 'office-extend t2 pip:tabulate==0.9.0 exits 0' [ "$rc" = 0 ]
+OFFICE_SANDBOX_IMAGE=office-sandbox-local:t2 launch "$job" -- python -c 'import tabulate'
+check 'tabulate imports in office-sandbox-local:t2' [ "$rc" = 0 ]
+rc=-
+check 'successful builds leave only their images' no_leftovers "$t12"
+
+# 15c. A failed build gives 125 and leaves no image. An apt name is exact:
+# apt-get alone would install every match of "cowsa." as a regular
+# expression, read "jq+" as jq and "jq-" as a removal, and succeed.
+for bad in apt:no-such-package-xyz apt:cowsa. apt:jq+ apt:jq-; do
+  extend t4 "$bad"
+  check "apt package '$bad' gives 125" [ "$rc" = 125 ]
+done
+before=$(image_id office-sandbox-local:t1)
+extend t1 apt:no-such-package-xyz
+check 'failed rebuild of t1 gives 125' [ "$rc" = 125 ]
+check 'failed rebuild leaves the existing t1 untouched' [ "$(image_id office-sandbox-local:t1)" = "$before" ]
+
+# 15d. A derived image that fails office-selftest gives 1 and is removed.
+rc=build
+if printf 'FROM %s\nUSER 0\nRUN rm /usr/local/bin/office-selftest\nUSER 65534:65534\n' "$image" |
+  docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
+  OFFICE_SANDBOX_IMAGE=$probe_image extend t1 apt:file
+fi
+check 'failed self-test gives 1' [ "$rc" = 1 ]
+check 'failed self-test leaves the existing t1 untouched' [ "$(image_id office-sandbox-local:t1)" = "$before" ]
+rc=-
+check 'failed builds leave nothing behind' no_leftovers "$t12"
+
+# 15e. SIGTERM during the build removes the build context and the image.
+# The base's apt-get hangs, and a per-run label defeats the build cache.
+rc=build
+if {
+  printf 'FROM %s\nLABEL org.quokkify.office-sandbox.test=%s\nUSER 0\n' "$image" "$$"
+  printf '%s\n' "RUN printf '#!/bin/sh\\nsleep 60\\n' >/usr/local/bin/apt-get && chmod 755 /usr/local/bin/apt-get"
+} | docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
+  OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" t5 apt:file >/dev/null 2>"$err" &
+  pid=$!
+  sleep 5
+  kill -TERM "$pid" 2>/dev/null
+  wait "$pid"
+  rc=$?
+fi
+check 'SIGTERM during the build gives 143' [ "$rc" = 143 ]
+rc=-
+check 'SIGTERM during the build leaves nothing behind' no_leftovers "$t12"
+
+remove_local_tags
+check 'test images office-sandbox-local:t* are removed' [ -z "$(local_tags)" ]
 
 if [ "$failures" -gt 0 ]; then
   printf '%s check(s) failed\n' "$failures"

@@ -1,0 +1,161 @@
+#!/bin/sh
+# office-extend: build the local image office-sandbox-local:<NAME> on top of
+# the office sandbox image, adding only named Debian or PyPI packages. The
+# build context is an empty directory, so no document ever enters the build,
+# and only the build uses the network. The new image replaces an existing one
+# of the same name only after it passed office-selftest under office-run.
+#
+# Usage: office-extend NAME SPEC [SPEC...]
+#   NAME  [a-z0-9][a-z0-9-]{0,40}
+#   SPEC  apt:<package> | pip:<package>==<version>
+#   OFFICE_SANDBOX_IMAGE overrides the base image.
+# Prints the image reference as the only line on stdout. Exit codes: 0; 2 bad
+# arguments, base image or jobs directory; 125 docker is unavailable or the
+# build failed; 1 the new image failed its self-test (it is removed).
+set -u
+unset CDPATH
+LC_ALL=C
+export LC_ALL
+
+REPO=office-sandbox-local
+base=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
+
+fail() {
+  printf 'office-extend: %s\n' "$2" >&2
+  exit "$1"
+}
+usage() {
+  fail 2 "$1; usage: office-extend NAME apt:<package>|pip:<package>==<version> [...]"
+}
+# Package names and pip versions: an alphanumeric first character, then only
+# the listed characters, so a value can be neither an option, a URL, a path,
+# a version constraint nor shell or Dockerfile syntax.
+is_package() {
+  case $1 in
+    [A-Za-z0-9]*) case $1 in *[!A-Za-z0-9._+-]*) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
+}
+is_version() {
+  case $1 in
+    [A-Za-z0-9]*) case $1 in *[!A-Za-z0-9._+!-]*) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
+}
+
+# Arguments. Each accepted value is written single-quoted into the Dockerfile.
+[ "$#" -ge 1 ] || usage "missing NAME"
+name=$1
+shift
+case $name in
+  '' | [!a-z0-9]* | *[!a-z0-9-]*) usage "NAME must match [a-z0-9][a-z0-9-]{0,40}" ;;
+esac
+[ "${#name}" -le 41 ] || usage "NAME must match [a-z0-9][a-z0-9-]{0,40}"
+[ "$#" -ge 1 ] || usage "missing SPEC"
+apt=
+pip=
+for spec in "$@"; do
+  case $spec in
+    apt:*)
+      pkg=${spec#apt:}
+      is_package "$pkg" || usage "invalid apt package in SPEC: $spec"
+      apt="$apt '$pkg'"
+      ;;
+    pip:*==*)
+      pkg=${spec#pip:}
+      ver=${pkg#*==}
+      pkg=${pkg%%==*}
+      if ! is_package "$pkg" || ! is_version "$ver"; then
+        usage "invalid pip package or version in SPEC: $spec"
+      fi
+      pip="$pip '$pkg==$ver'"
+      ;;
+    *) usage "SPEC must be apt:<package> or pip:<package>==<version>: $spec" ;;
+  esac
+done
+
+# Base image: a plain image reference, never the image being built.
+case $base in
+  '' | -* | *[!A-Za-z0-9._/:@-]*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
+esac
+[ "$base" != "$REPO:$name" ] || usage "OFFICE_SANDBOX_IMAGE must not be $REPO:$name itself"
+
+# Jobs directory for the self-test run; office-run checks it in full.
+if [ -n "${OFFICE_JOBS_DIR:-}" ]; then
+  jobs=$OFFICE_JOBS_DIR
+else
+  [ -n "${HOME:-}" ] || usage "HOME is not set"
+  jobs=$HOME/work/office
+fi
+[ -d "$jobs" ] || usage "jobs directory $jobs does not exist"
+here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || fail 125 "cannot locate office-run"
+
+docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
+  fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
+
+# Build under a unique temporary tag. Traps go in before any state exists;
+# an interrupted run stops the build or the self-test and removes the build
+# directory, the temporary tag and the job directory.
+tmp=$REPO:$name.build-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
+work=
+jobdir=
+bpid=
+# shellcheck disable=SC2329 # called by the EXIT trap
+cleanup() {
+  if [ -n "$bpid" ]; then
+    kill "$bpid" 2>/dev/null
+    wait "$bpid" 2>/dev/null
+  fi
+  docker rmi "$tmp" >/dev/null 2>&1
+  case $jobdir in
+    "$jobs"/office-extend.?*) rm -rf -- "$jobdir" ;;
+  esac
+  if [ -n "$work" ]; then
+    rm -f -- "$work/Dockerfile"
+    rmdir -- "$work/context" "$work" 2>/dev/null
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+work=$(mktemp -d "${TMPDIR:-/tmp}/office-extend.XXXXXX") || fail 125 "cannot create a temporary directory"
+mkdir -- "$work/context" || fail 125 "cannot create the build context"
+
+# apt names must be exact package names: apt-get would otherwise read
+# "name-" as a removal and an unknown name with "." or "+" as a pattern.
+{
+  printf 'FROM %s\nUSER 0\n' "$base"
+  if [ -n "$apt" ]; then
+    # shellcheck disable=SC2016 # $p is expanded by the shell in the build
+    printf 'RUN apt-get update && for p in%s; do apt-cache pkgnames -- "$p" | grep -qxF -- "$p" || { echo "no such apt package: $p" >&2; exit 100; }; done && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --%s && rm -rf /var/lib/apt/lists/*\n' "$apt" "$apt"
+  fi
+  if [ -n "$pip" ]; then
+    printf 'RUN /opt/venv/bin/python -m pip install --no-cache-dir --%s\n' "$pip"
+  fi
+  printf 'USER 65534:65534\n'
+} >"$work/Dockerfile" || fail 125 "cannot write the Dockerfile"
+
+docker build --pull=false -t "$tmp" -f "$work/Dockerfile" "$work/context" >&2 &
+bpid=$!
+wait "$bpid"
+rc=$?
+bpid=
+[ "$rc" -eq 0 ] || fail 125 "building $REPO:$name failed"
+
+# Self-test through office-run, in a fresh job directory of its own.
+jobdir=$(mktemp -d "$jobs/office-extend.XXXXXX") || fail 125 "cannot create a job directory in $jobs"
+OFFICE_SANDBOX_IMAGE=$tmp sh "$here/office-run" "$jobdir" -- office-selftest >&2 &
+bpid=$!
+wait "$bpid"
+rc=$?
+bpid=
+[ "$rc" -eq 0 ] || fail 1 "office-selftest failed in the new image (office-run exit $rc); image removed"
+
+# Replace the image of this name; its previous version is removed when
+# nothing else uses it.
+old=$(docker image inspect --format '{{.Id}}' -- "$REPO:$name" 2>/dev/null)
+docker tag "$tmp" "$REPO:$name" || fail 125 "cannot tag $REPO:$name"
+new=$(docker image inspect --format '{{.Id}}' -- "$REPO:$name" 2>/dev/null)
+if [ -n "$old" ] && [ "$old" != "$new" ]; then docker rmi "$old" >/dev/null 2>&1; fi
+printf '%s:%s\n' "$REPO" "$name"
