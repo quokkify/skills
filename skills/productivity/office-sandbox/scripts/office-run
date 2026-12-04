@@ -25,8 +25,6 @@ LABEL=org.quokkify.office-sandbox.contract
 image=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
 timeout=300
 memory=768m
-nl='
-'
 
 fail() {
   printf 'office-run: %s\n' "$2" >&2
@@ -35,6 +33,11 @@ fail() {
 usage() {
   fail 2 "$1; usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]"
 }
+# BEGIN shared rules for HOME and the jobs directory. office-run and
+# office-extend carry this block textually identical (the contract test
+# compares them); change both copies together.
+nl='
+'
 # physical DIR: set $resolved to the canonical path of DIR. The external pwd
 # calls getcwd, which normalises letter case and firmlinks; the trailing dot
 # keeps a newline at the end of a name from being stripped.
@@ -54,6 +57,45 @@ has_ancestor() {
   done
   return 1
 }
+# check_home_and_jobs: set $home and $root, both resolved, or refuse through
+# usage. HOME must resolve (fail closed). The docker CLI runs plugins and
+# reads its configuration from $HOME/.docker, so when the account database
+# names an existing directory, HOME must be that directory; with no answer
+# from the database HOME alone is used. The database tools run by absolute
+# path, never through PATH. The jobs directory
+# ${OFFICE_JOBS_DIR:-$HOME/work/office} must exist and must be neither /,
+# nor the home directory, nor a parent of it (so HOME never lies inside it).
+check_home_and_jobs() {
+  [ -n "${HOME:-}" ] || usage "HOME is not set"
+  physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
+  home=$resolved
+  acct=
+  for tool in /usr/bin/getent /bin/getent; do
+    if [ -x "$tool" ]; then
+      acct=$("$tool" passwd "$(/usr/bin/id -u)" 2>/dev/null)
+      acct=${acct#*:*:*:*:*:}
+      acct=${acct%%:*}
+      break
+    fi
+  done
+  if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
+    acct=$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory 2>/dev/null)
+    acct=${acct#NFSHomeDirectory:}
+    acct=${acct#"${acct%%[! "$nl"]*}"}
+  fi
+  if [ -n "$acct" ] && physical "$acct" 2>/dev/null && [ ! "$home" -ef "$resolved" ]; then
+    usage "HOME $HOME is not the account's home directory $resolved"
+  fi
+  root_in=${OFFICE_JOBS_DIR:-$home/work/office}
+  [ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
+  physical "$root_in" || usage "cannot resolve jobs directory $root_in"
+  root=$resolved
+  [ ! "$root" -ef / ] || usage "jobs directory must not be /"
+  if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
+    usage "jobs directory must not be the home directory $home or a parent of it"
+  fi
+}
+# END shared rules for HOME and the jobs directory.
 
 # Arguments.
 while [ "$#" -gt 0 ]; do
@@ -93,35 +135,8 @@ case $image in
   '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
 esac
 
-# Home directories: $HOME must resolve (fail closed), and the account
-# database's home is checked as well, so a wrong $HOME cannot expose the
-# real one. Without getent or dscl the account home is $HOME alone.
-[ -n "${HOME:-}" ] || usage "HOME is not set"
-physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
-home=$resolved
-acct=
-if command -v getent >/dev/null 2>&1; then
-  acct=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
-fi
-if [ -z "$acct" ] && command -v dscl >/dev/null 2>&1; then
-  acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null)
-  acct=${acct#NFSHomeDirectory:}
-  acct=${acct#"${acct%%[! "$nl"]*}"}
-fi
-acct_home=$home
-if [ -n "$acct" ] && physical "$acct" 2>/dev/null; then acct_home=$resolved; fi
-
-# Jobs directory: exists, and is not /, nor either home or a parent of it.
-root_in=${OFFICE_JOBS_DIR:-$home/work/office}
-[ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
-physical "$root_in" || usage "cannot resolve jobs directory $root_in"
-root=$resolved
-[ ! "$root" -ef / ] || usage "jobs directory must not be /"
-for h in "$home" "$acct_home"; do
-  if [ "$root" -ef "$h" ] || has_ancestor "$h" "$root"; then
-    usage "jobs directory must not be the home directory $h or a parent of it"
-  fi
-done
+# HOME and the jobs directory, before any docker call.
+check_home_and_jobs
 
 # Job directory: an existing directory, not a link, directly inside the jobs
 # directory after resolution (so no part of its path is writable from inside

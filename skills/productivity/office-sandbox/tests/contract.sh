@@ -24,11 +24,15 @@ nl='
 # Traps go in first; cleanup removes only a directory that mktemp created
 # with the expected prefix, and may run more than once.
 tmp=
-# remove_local_tags: remove the office-extend test images (names t<digit>...)
-# and any temporary tags of them.
-remove_local_tags() {
+# office-extend test images are named ct-<pid>-<n>, unique to this run;
+# remove_local_tags removes those and their temporary tags, nothing else.
+t=ct-$$-
+local_tags() {
   docker image ls --format '{{.Repository}}:{{.Tag}}' office-sandbox-local |
-    grep '^office-sandbox-local:t[0-9]' | while read -r ref; do
+    grep "^office-sandbox-local:$t" | sort
+}
+remove_local_tags() {
+  local_tags | while read -r ref; do
     docker rmi "$ref" >/dev/null 2>&1
   done
 }
@@ -167,19 +171,24 @@ for pair in "$HOME|$scratch" "/|$top" "$(dirname -- "$HOME")|$HOME"; do
   check "OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
 done
 
-# 8a. A wrong HOME fails closed, and the account database's home is guarded
-# even when HOME points elsewhere (/tmp: outside the real home, so only the
-# account-database check can refuse these rows).
+# 8a. A wrong HOME fails closed. When the account database names a home,
+# HOME must be that directory (/tmp is outside the real home, so only the
+# account-database rule refuses these rows). The lookup uses the same tools,
+# by the same absolute paths, as the scripts.
 env_nodocker HOME=/nonexistent sh "$launcher" "$job" -- true
 check 'HOME=/nonexistent is refused with 2' [ "$rc" = 2 ]
 acct=
-if command -v getent >/dev/null 2>&1; then
-  acct=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+for tool in /usr/bin/getent /bin/getent; do
+  if [ -x "$tool" ]; then
+    acct=$("$tool" passwd "$(/usr/bin/id -u)" 2>/dev/null | cut -d: -f6)
+    break
+  fi
+done
+if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
+  acct=$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: *//p')
 fi
-if [ -z "$acct" ] && command -v dscl >/dev/null 2>&1; then
-  acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: *//p')
-fi
-if [ -n "$acct" ] && [ "$acct" -ef "$HOME" ]; then
+has_acct() { [ -n "$acct" ] && [ "$acct" -ef "$HOME" ]; }
+if has_acct; then
   env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$HOME" sh "$launcher" "$scratch" -- true
   check 'unrelated HOME, jobs directory = real home: refused with 2' [ "$rc" = 2 ]
   env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$(dirname -- "$HOME")" sh "$launcher" "$HOME" -- true
@@ -187,6 +196,37 @@ if [ -n "$acct" ] && [ "$acct" -ef "$HOME" ]; then
 else
   skip 'account-database rows: no getent/dscl home matching HOME here'
 fi
+
+# 8d. The docker CLI runs plugins from $HOME/.docker, so a caller-chosen HOME
+# must not decide what runs as "docker build". A scratch HOME holds a planted
+# docker-buildx plugin that leaves a marker (the reviewer's experiment); the
+# rows run with docker reachable, so only the HOME rule can refuse them.
+fakehome=$scratch/fakehome
+marker=$scratch/plugin-ran
+mkdir -p "$fakehome/.docker/cli-plugins" || exit 1
+printf '#!/bin/sh\n: >"%s"\nexit 1\n' "$marker" >"$fakehome/.docker/cli-plugins/docker-buildx"
+chmod 755 "$fakehome/.docker/cli-plugins/docker-buildx"
+planted_ok() { [ "$rc" = 2 ] && [ ! -e "$marker" ]; }
+if has_acct; then
+  HOME=$fakehome sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  rc=$?
+  check 'office-run: HOME with a planted docker plugin is refused with 2' planted_ok
+  HOME=$fakehome OFFICE_SANDBOX_IMAGE=$image sh "$extender" "${t}h" apt:no-such-package-xyz >"$out" 2>"$err"
+  rc=$?
+  check 'office-extend: HOME with a planted docker plugin is refused with 2, plugin not run' planted_ok
+else
+  skip 'planted-plugin HOME rows: no getent/dscl home matching HOME here'
+fi
+# HOME inside the jobs directory (a job directory) is refused in every case.
+env_nodocker HOME="$job" sh "$launcher" "$job" -- true
+check 'office-run: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
+env_nodocker HOME="$job" sh "$extender" "${t}h" apt:file
+check 'office-extend: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
+# Both scripts carry the same shared block of these rules.
+shared() { sed -n '/^# BEGIN shared rules/,/^# END shared rules/p' "$1"; }
+shared_ok() { [ -n "$(shared "$launcher")" ] && [ "$(shared "$launcher")" = "$(shared "$extender")" ]; }
+rc=-
+check 'office-run and office-extend carry the same shared HOME block' shared_ok
 
 # 8b. Case variants name the same directory on a case-insensitive filesystem.
 home_up=$(upper "$HOME")
@@ -290,17 +330,31 @@ done
 
 # 15. office-extend builds office-sandbox-local:<NAME> from named packages
 # only. Its scratch directories go to a private TMPDIR so leftovers show.
+# Test images are named ${t}<n> ($t is unique to this run).
 extend() {
   sh "$extender" "$@" >"$out" 2>"$err"
+  rc=$?
+}
+# extend_img IMAGE ARGS... and launch_img IMAGE ARGS...: the same with
+# OFFICE_SANDBOX_IMAGE set for that one call (an assignment in front of a
+# function call would stay set in a POSIX shell).
+extend_img() {
+  img=$1
+  shift
+  OFFICE_SANDBOX_IMAGE=$img sh "$extender" "$@" >"$out" 2>"$err"
+  rc=$?
+}
+launch_img() {
+  img=$1
+  shift
+  OFFICE_SANDBOX_IMAGE=$img sh "$launcher" "$@" >"$out" 2>"$err" &
+  pid=$!
+  wait "$pid"
   rc=$?
 }
 extend_nodocker() {
   DOCKER_HOST=$bad_host sh "$extender" "$@" >"$out" 2>"$err"
   rc=$?
-}
-local_tags() {
-  docker image ls --format '{{.Repository}}:{{.Tag}}' office-sandbox-local |
-    grep '^office-sandbox-local:t[0-9]' | sort
 }
 image_id() { docker image inspect --format '{{.Id}}' -- "$1" 2>/dev/null; }
 # no_leftovers TAGS: no scratch directory remains and the test tags are TAGS.
@@ -314,7 +368,9 @@ tmpdir=$scratch/tmpdir
 mkdir "$tmpdir" || exit 1
 TMPDIR=$tmpdir
 export TMPDIR
-t12=$(printf '%s\n' office-sandbox-local:t1 office-sandbox-local:t2)
+i1=office-sandbox-local:${t}1
+i2=office-sandbox-local:${t}2
+i12=$(printf '%s\n' "$i1" "$i2" | sort)
 
 # 15a. Anything but a valid NAME, package SPECs and base image is refused
 # before docker is touched (an unreachable daemon would give 125 instead).
@@ -322,62 +378,109 @@ t12=$(printf '%s\n' office-sandbox-local:t1 office-sandbox-local:t2)
 for bad in 'pip:tabulate' 'apt:file;id' 'apt:-o' 'pip:https://example.org/x.whl' \
   'curl:x' 'apt:' 'pip:==1' 'pip:a==' 'pip:a==1==2' 'pip:a==-1' 'apt:a b' \
   'apt:a/b' 'apt:a=1' 'pip:a==1;b' 'pip:a[x]==1' 'apt:$(id)' "apt:a${nl}RUN id"; do
-  extend_nodocker t3 "$bad"
+  extend_nodocker "${t}3" "$bad"
   check "SPEC '$bad' is refused with 2" [ "$rc" = 2 ]
 done
 for bad in T1 ../x -x '' "$(printf '%042d' 0)"; do
   extend_nodocker "$bad" apt:file
   check "NAME '$bad' is refused with 2" [ "$rc" = 2 ]
 done
-extend_nodocker t3
+extend_nodocker "${t}3"
 check 'no SPEC is refused with 2' [ "$rc" = 2 ]
-for bad in -x "x${nl}RUN id" 'x AS y' office-sandbox-local:t3; do
-  env_nodocker OFFICE_SANDBOX_IMAGE="$bad" sh "$extender" t3 apt:file
+for bad in -x "x${nl}RUN id" 'x AS y' "office-sandbox-local:${t}3"; do
+  env_nodocker OFFICE_SANDBOX_IMAGE="$bad" sh "$extender" "${t}3" apt:file
   check "base image '$bad' is refused with 2" [ "$rc" = 2 ]
 done
-env_nodocker OFFICE_JOBS_DIR="$scratch/missing" sh "$extender" t3 apt:file
+env_nodocker OFFICE_JOBS_DIR="$scratch/missing" sh "$extender" "${t}3" apt:file
 check 'missing jobs directory is refused with 2' [ "$rc" = 2 ]
+# The jobs-directory rules of office-run apply before the build.
+for root in / "$HOME" "$(dirname -- "$HOME")"; do
+  env_nodocker OFFICE_JOBS_DIR="$root" sh "$extender" "${t}3" apt:file
+  check "office-extend: OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
+done
+# A copy of office-extend without office-run next to it.
+mkdir "$scratch/lone" && cp "$extender" "$scratch/lone/office-extend"
+env_nodocker sh "$scratch/lone/office-extend" "${t}3" apt:file
+check 'office-run missing next to office-extend is refused with 2' [ "$rc" = 2 ]
+# A base that is absent locally is pulled only from the published
+# repository. Docker is reachable here; a docker shim first on PATH logs
+# every subcommand, so the row shows that no pull was attempted.
+mkdir "$scratch/shim" || exit 1
+real_docker=$(command -v docker)
+# shellcheck disable=SC2016 # "$*" and "$@" are expanded by the shim
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$scratch/docker.log" "$real_docker" >"$scratch/shim/docker"
+chmod 755 "$scratch/shim/docker"
+PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 sh "$extender" "${t}3" apt:file >"$out" 2>"$err"
+rc=$?
+nopull_ok() {
+  [ "$rc" = 2 ] && grep -q '^image inspect' "$scratch/docker.log" &&
+    ! grep -q pull "$scratch/docker.log"
+}
+check 'absent base outside the published repository: 2, no pull attempted' nopull_ok
+# A local base without the contract label is refused before any build.
+rc=build
+if printf 'FROM %s\nLABEL %s=\n' "$image" "$label" |
+  docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
+  extend_img "$probe_image" "${t}3" apt:file
+fi
+check 'base without the contract label is refused with 2' [ "$rc" = 2 ]
 rc=-
 check 'refused calls created no image' no_leftovers ''
 
 # 15b. An apt package and a pinned pip package are added; the result runs
-# under office-run (contract label inherited, so not 3), not as root.
-extend t1 apt:file
-ext_ok() { [ "$rc" = 0 ] && [ "$(cat "$out")" = office-sandbox-local:t1 ]; }
-check 'office-extend t1 apt:file prints exactly the image' ext_ok
-OFFICE_SANDBOX_IMAGE=office-sandbox-local:t1 launch "$job" -- file --version
-check 'file --version runs in office-sandbox-local:t1' [ "$rc" = 0 ]
-OFFICE_SANDBOX_IMAGE=office-sandbox-local:t1 launch "$job" -- id -u
-check 'office-sandbox-local:t1 does not run as root' uid_ok
-extend t2 pip:tabulate==0.9.0
-check 'office-extend t2 pip:tabulate==0.9.0 exits 0' [ "$rc" = 0 ]
-OFFICE_SANDBOX_IMAGE=office-sandbox-local:t2 launch "$job" -- python -c 'import tabulate'
-check 'tabulate imports in office-sandbox-local:t2' [ "$rc" = 0 ]
+# under office-run (contract label inherited, so not 3), not as root. The
+# first build runs through a symbolic link to office-extend, with a trailing
+# slash on OFFICE_JOBS_DIR.
+mkdir "$scratch/bin" && ln -s "$extender" "$scratch/bin/office-extend"
+OFFICE_JOBS_DIR=$jobs/ sh "$scratch/bin/office-extend" "${t}1" apt:file >"$out" 2>"$err"
+rc=$?
+ext_ok() { [ "$rc" = 0 ] && [ "$(cat "$out")" = "$i1" ]; }
+check 'office-extend (via a symlink) NAME apt:file prints exactly the image' ext_ok
+launch_img "$i1" "$job" -- file --version
+check 'file --version runs in the apt:file image' [ "$rc" = 0 ]
+launch_img "$i1" "$job" -- id -u
+check 'the apt:file image does not run as root' uid_ok
+extend "${t}2" pip:tabulate==0.9.0
+check 'office-extend NAME pip:tabulate==0.9.0 exits 0' [ "$rc" = 0 ]
+launch_img "$i2" "$job" -- python -c 'import tabulate'
+check 'tabulate imports in the pip image' [ "$rc" = 0 ]
 rc=-
-check 'successful builds leave only their images' no_leftovers "$t12"
+check 'successful builds leave only their images' no_leftovers "$i12"
 
 # 15c. A failed build gives 125 and leaves no image. An apt name is exact:
 # apt-get alone would install every match of "cowsa." as a regular
-# expression, read "jq+" as jq and "jq-" as a removal, and succeed.
-for bad in apt:no-such-package-xyz apt:cowsa. apt:jq+ apt:jq-; do
-  extend t4 "$bad"
-  check "apt package '$bad' gives 125" [ "$rc" = 125 ]
+# expression, read "jq+" as jq and "jq-" as a removal, and succeed. pip
+# takes wheels only: docopt 0.6.2 exists only as a source distribution.
+for bad in apt:no-such-package-xyz apt:cowsa. apt:jq+ apt:jq- pip:docopt==0.6.2; do
+  extend "${t}4" "$bad"
+  check "'$bad' gives 125" [ "$rc" = 125 ]
 done
-before=$(image_id office-sandbox-local:t1)
-extend t1 apt:no-such-package-xyz
-check 'failed rebuild of t1 gives 125' [ "$rc" = 125 ]
-check 'failed rebuild leaves the existing t1 untouched' [ "$(image_id office-sandbox-local:t1)" = "$before" ]
+before=$(image_id "$i1")
+extend "${t}1" apt:no-such-package-xyz
+check 'failed rebuild gives 125' [ "$rc" = 125 ]
+check 'failed rebuild leaves the existing image untouched' [ "$(image_id "$i1")" = "$before" ]
 
 # 15d. A derived image that fails office-selftest gives 1 and is removed.
 rc=build
 if printf 'FROM %s\nUSER 0\nRUN rm /usr/local/bin/office-selftest\nUSER 65534:65534\n' "$image" |
   docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
-  OFFICE_SANDBOX_IMAGE=$probe_image extend t1 apt:file
+  extend_img "$probe_image" "${t}1" apt:file
 fi
 check 'failed self-test gives 1' [ "$rc" = 1 ]
-check 'failed self-test leaves the existing t1 untouched' [ "$(image_id office-sandbox-local:t1)" = "$before" ]
+check 'failed self-test leaves the existing image untouched' [ "$(image_id "$i1")" = "$before" ]
+# office-run's own exit code decides: 125 (could not run) stays 125, 3 (a
+# contract mismatch) is a failed self-test. A stand-in office-run next to a
+# copy of office-extend returns the code.
+# shellcheck disable=SC2016 # $OFFICE_TEST_RC is expanded by the stand-in
+mkdir "$scratch/fake" && cp "$extender" "$scratch/fake/office-extend" &&
+  printf '#!/bin/sh\nexit "$OFFICE_TEST_RC"\n' >"$scratch/fake/office-run"
+for pair in 125:125 3:1; do
+  OFFICE_TEST_RC=${pair%:*} sh "$scratch/fake/office-extend" "${t}1" apt:file >"$out" 2>"$err"
+  rc=$?
+  check "office-run exit ${pair%:*} during the self-test gives ${pair#*:}" [ "$rc" = "${pair#*:}" ]
+done
 rc=-
-check 'failed builds leave nothing behind' no_leftovers "$t12"
+check 'failed builds leave nothing behind' no_leftovers "$i12"
 
 # 15e. SIGTERM during the build removes the build context and the image.
 # The base's apt-get hangs, and a per-run label defeats the build cache.
@@ -386,7 +489,7 @@ if {
   printf 'FROM %s\nLABEL org.quokkify.office-sandbox.test=%s\nUSER 0\n' "$image" "$$"
   printf '%s\n' "RUN printf '#!/bin/sh\\nsleep 60\\n' >/usr/local/bin/apt-get && chmod 755 /usr/local/bin/apt-get"
 } | docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
-  OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" t5 apt:file >/dev/null 2>"$err" &
+  OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" "${t}5" apt:file >/dev/null 2>"$err" &
   pid=$!
   sleep 5
   kill -TERM "$pid" 2>/dev/null
@@ -395,10 +498,10 @@ if {
 fi
 check 'SIGTERM during the build gives 143' [ "$rc" = 143 ]
 rc=-
-check 'SIGTERM during the build leaves nothing behind' no_leftovers "$t12"
+check 'SIGTERM during the build leaves nothing behind' no_leftovers "$i12"
 
 remove_local_tags
-check 'test images office-sandbox-local:t* are removed' [ -z "$(local_tags)" ]
+check "this run's test images office-sandbox-local:$t* are removed" [ -z "$(local_tags)" ]
 
 if [ "$failures" -gt 0 ]; then
   printf '%s check(s) failed\n' "$failures"

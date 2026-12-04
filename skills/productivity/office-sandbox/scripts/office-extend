@@ -8,17 +8,23 @@
 # Usage: office-extend NAME SPEC [SPEC...]
 #   NAME  [a-z0-9][a-z0-9-]{0,40}
 #   SPEC  apt:<package> | pip:<package>==<version>
-#   OFFICE_SANDBOX_IMAGE overrides the base image.
+#   OFFICE_SANDBOX_IMAGE overrides the base image. The base must be present
+#   locally and carry the contract label; only the published repository is
+#   pulled when absent.
 # Prints the image reference as the only line on stdout. Exit codes: 0; 2 bad
-# arguments, base image or jobs directory; 125 docker is unavailable or the
-# build failed; 1 the new image failed its self-test (it is removed).
+# arguments, HOME, jobs directory, base image, or office-run missing; 125
+# docker is unavailable, the build failed or the self-test could not run;
+# 1 the new image failed its self-test (it is removed).
 set -u
 unset CDPATH
 LC_ALL=C
 export LC_ALL
 
+CONTRACT=1
+LABEL=org.quokkify.office-sandbox.contract
+PUBLISHED=ghcr.io/quokkify/office-sandbox
 REPO=office-sandbox-local
-base=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
+base=${OFFICE_SANDBOX_IMAGE:-$PUBLISHED:office}
 
 fail() {
   printf 'office-extend: %s\n' "$2" >&2
@@ -42,6 +48,69 @@ is_version() {
     *) return 1 ;;
   esac
 }
+# BEGIN shared rules for HOME and the jobs directory. office-run and
+# office-extend carry this block textually identical (the contract test
+# compares them); change both copies together.
+nl='
+'
+# physical DIR: set $resolved to the canonical path of DIR. The external pwd
+# calls getcwd, which normalises letter case and firmlinks; the trailing dot
+# keeps a newline at the end of a name from being stripped.
+physical() {
+  resolved=$(cd -P -- "$1" && /bin/pwd -P && echo .) || return 1
+  resolved=${resolved%?}
+  resolved=${resolved%?}
+}
+# has_ancestor PATH DIR: true when a proper ancestor of PATH is the same
+# directory as DIR (compared by identity, not by spelling).
+has_ancestor() {
+  a=$1
+  while [ "$a" != / ]; do
+    a=${a%/*}
+    [ -n "$a" ] || a=/
+    if [ "$a" -ef "$2" ]; then return 0; fi
+  done
+  return 1
+}
+# check_home_and_jobs: set $home and $root, both resolved, or refuse through
+# usage. HOME must resolve (fail closed). The docker CLI runs plugins and
+# reads its configuration from $HOME/.docker, so when the account database
+# names an existing directory, HOME must be that directory; with no answer
+# from the database HOME alone is used. The database tools run by absolute
+# path, never through PATH. The jobs directory
+# ${OFFICE_JOBS_DIR:-$HOME/work/office} must exist and must be neither /,
+# nor the home directory, nor a parent of it (so HOME never lies inside it).
+check_home_and_jobs() {
+  [ -n "${HOME:-}" ] || usage "HOME is not set"
+  physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
+  home=$resolved
+  acct=
+  for tool in /usr/bin/getent /bin/getent; do
+    if [ -x "$tool" ]; then
+      acct=$("$tool" passwd "$(/usr/bin/id -u)" 2>/dev/null)
+      acct=${acct#*:*:*:*:*:}
+      acct=${acct%%:*}
+      break
+    fi
+  done
+  if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
+    acct=$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory 2>/dev/null)
+    acct=${acct#NFSHomeDirectory:}
+    acct=${acct#"${acct%%[! "$nl"]*}"}
+  fi
+  if [ -n "$acct" ] && physical "$acct" 2>/dev/null && [ ! "$home" -ef "$resolved" ]; then
+    usage "HOME $HOME is not the account's home directory $resolved"
+  fi
+  root_in=${OFFICE_JOBS_DIR:-$home/work/office}
+  [ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
+  physical "$root_in" || usage "cannot resolve jobs directory $root_in"
+  root=$resolved
+  [ ! "$root" -ef / ] || usage "jobs directory must not be /"
+  if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
+    usage "jobs directory must not be the home directory $home or a parent of it"
+  fi
+}
+# END shared rules for HOME and the jobs directory.
 
 # Arguments. Each accepted value is written single-quoted into the Dockerfile.
 [ "$#" -ge 1 ] || usage "missing NAME"
@@ -80,18 +149,44 @@ case $base in
 esac
 [ "$base" != "$REPO:$name" ] || usage "OFFICE_SANDBOX_IMAGE must not be $REPO:$name itself"
 
-# Jobs directory for the self-test run; office-run checks it in full.
-if [ -n "${OFFICE_JOBS_DIR:-}" ]; then
-  jobs=$OFFICE_JOBS_DIR
-else
-  [ -n "${HOME:-}" ] || usage "HOME is not set"
-  jobs=$HOME/work/office
+# The sibling office-run, found through any symbolic links to this script.
+self=$0
+i=0
+while [ -L "$self" ]; do
+  [ "$i" -lt 40 ] || usage "too many symbolic links to $0"
+  link=$(readlink -- "$self") || usage "cannot read the symbolic link $self"
+  case $link in
+    /*) self=$link ;;
+    *) case $self in */*) self=${self%/*}/$link ;; *) self=$link ;; esac ;;
+  esac
+  i=$((i + 1))
+done
+case $self in */*) dir=${self%/*} ;; *) dir=. ;; esac
+here=$(cd -P -- "${dir:-/}" && pwd -P) || usage "cannot locate the directory of $self"
+if [ ! -f "$here/office-run" ] || [ ! -r "$here/office-run" ]; then
+  usage "office-run is not next to office-extend in $here"
 fi
-[ -d "$jobs" ] || usage "jobs directory $jobs does not exist"
-here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || fail 125 "cannot locate office-run"
+
+# HOME and the jobs directory (for the self-test), before any docker call.
+check_home_and_jobs
 
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
   fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
+
+# Base image: present locally and carrying this contract's label, so no
+# unknown image's ONBUILD triggers or shell run as root in the build. Only
+# the published repository is pulled; any other base the caller pulls.
+if ! docker image inspect -- "$base" >/dev/null 2>&1; then
+  case $base in
+    "$PUBLISHED" | "$PUBLISHED":* | "$PUBLISHED"@*) ;;
+    *) usage "base image $base is not present locally; only $PUBLISHED is pulled automatically, pull other bases yourself" ;;
+  esac
+  printf 'office-extend: image %s is not present locally, pulling it\n' "$base" >&2
+  docker pull -q -- "$base" >&2 || fail 125 "could not pull $base"
+fi
+found=$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }}" -- "$base" 2>/dev/null) ||
+  fail 125 "could not inspect $base"
+[ "$found" = "$CONTRACT" ] || usage "base image $base does not carry $LABEL=$CONTRACT"
 
 # Build under a unique temporary tag. Traps go in before any state exists;
 # an interrupted run stops the build or the self-test and removes the build
@@ -108,35 +203,32 @@ cleanup() {
   fi
   docker rmi "$tmp" >/dev/null 2>&1
   case $jobdir in
-    "$jobs"/office-extend.?*) rm -rf -- "$jobdir" ;;
+    "$root"/office-extend.?*) rm -rf -- "$jobdir" ;;
   esac
-  if [ -n "$work" ]; then
-    rm -f -- "$work/Dockerfile"
-    rmdir -- "$work/context" "$work" 2>/dev/null
-  fi
+  if [ -n "$work" ]; then rmdir -- "$work" 2>/dev/null; fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-work=$(mktemp -d "${TMPDIR:-/tmp}/office-extend.XXXXXX") || fail 125 "cannot create a temporary directory"
-mkdir -- "$work/context" || fail 125 "cannot create the build context"
+work=$(mktemp -d "${TMPDIR:-/tmp}/office-extend.XXXXXX") || fail 125 "cannot create the build context"
 
-# apt names must be exact package names: apt-get would otherwise read
-# "name-" as a removal and an unknown name with "." or "+" as a pattern.
-{
+# The Dockerfile goes to docker build on stdin, never through a file. apt
+# names must be exact package names: apt-get would otherwise read "name-" as
+# a removal and an unknown name with "." or "+" as a pattern. pip installs
+# wheels only, so no package runs its own build code during the install.
+dockerfile() {
   printf 'FROM %s\nUSER 0\n' "$base"
   if [ -n "$apt" ]; then
     # shellcheck disable=SC2016 # $p is expanded by the shell in the build
     printf 'RUN apt-get update && for p in%s; do apt-cache pkgnames -- "$p" | grep -qxF -- "$p" || { echo "no such apt package: $p" >&2; exit 100; }; done && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --%s && rm -rf /var/lib/apt/lists/*\n' "$apt" "$apt"
   fi
   if [ -n "$pip" ]; then
-    printf 'RUN /opt/venv/bin/python -m pip install --no-cache-dir --%s\n' "$pip"
+    printf 'RUN /opt/venv/bin/python -m pip install --no-cache-dir --only-binary=:all: --%s\n' "$pip"
   fi
   printf 'USER 65534:65534\n'
-} >"$work/Dockerfile" || fail 125 "cannot write the Dockerfile"
-
-docker build --pull=false -t "$tmp" -f "$work/Dockerfile" "$work/context" >&2 &
+}
+dockerfile | docker build --pull=false -t "$tmp" -f - "$work" >&2 &
 bpid=$!
 wait "$bpid"
 rc=$?
@@ -144,13 +236,17 @@ bpid=
 [ "$rc" -eq 0 ] || fail 125 "building $REPO:$name failed"
 
 # Self-test through office-run, in a fresh job directory of its own.
-jobdir=$(mktemp -d "$jobs/office-extend.XXXXXX") || fail 125 "cannot create a job directory in $jobs"
+jobdir=$(mktemp -d "$root/office-extend.XXXXXX") || fail 125 "cannot create a job directory in $root"
 OFFICE_SANDBOX_IMAGE=$tmp sh "$here/office-run" "$jobdir" -- office-selftest >&2 &
 bpid=$!
 wait "$bpid"
 rc=$?
 bpid=
-[ "$rc" -eq 0 ] || fail 1 "office-selftest failed in the new image (office-run exit $rc); image removed"
+case $rc in
+  0) ;;
+  125) fail 125 "could not run the self-test (office-run exit 125); image removed" ;;
+  *) fail 1 "office-selftest failed in the new image (office-run exit $rc); image removed" ;;
+esac
 
 # Replace the image of this name; its previous version is removed when
 # nothing else uses it.
