@@ -50,4 +50,8 @@ Every entry below is stored once at `skills/<category>/<name>/SKILL.md` and can 
 - [`game-performance-troubleshooting`](../skills/games/game-performance-troubleshooting/SKILL.md) — diagnose FPS, stutter, latency, and packet-loss symptoms.
 - [`game-source-reconnaissance`](../skills/games/game-source-reconnaissance/SKILL.md) — investigate open-source game mechanics and permitted automation seams.
 
+## productivity
+
+- [`office-sandbox`](../skills/productivity/office-sandbox/SKILL.md) — open untrusted docx, xlsx, pptx, and PDF files only inside a disposable no-network container: recalculate, convert, render, and extend the image safely.
+
 Provider-specific references are included only when they document public contracts or reusable failure modes. Personal, account, infrastructure, and private-project evidence is excluded.
