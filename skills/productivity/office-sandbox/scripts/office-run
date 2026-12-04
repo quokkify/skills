@@ -56,9 +56,11 @@ nl='
 '
 # physical DIR: set $resolved to the canonical path of DIR. The external pwd
 # calls getcwd, which normalises letter case and firmlinks; the trailing dot
-# keeps a newline at the end of a name from being stripped.
+# keeps a newline at the end of a name from being stripped. A relative DIR
+# gets a leading ./ so that "-" is never read as cd's "previous directory".
 physical() {
-  resolved=$(cd -P -- "$1" && /bin/pwd -P && echo .) || return 1
+  case $1 in /*) pdir=$1 ;; *) pdir=./$1 ;; esac
+  resolved=$(cd -P -- "$pdir" && /bin/pwd -P && echo .) || return 1
   resolved=${resolved%?}
   resolved=${resolved%?}
 }
@@ -160,6 +162,7 @@ check_home_and_jobs() {
     unix://*)
       sock=${DOCKER_HOST#unix://}
       [ -n "$sock" ] || usage "DOCKER_HOST must name a socket"
+      case ${sock##*/} in '' | . | ..) usage "DOCKER_HOST must name a socket file" ;; esac
       case $sock in */*) sdir=${sock%/*} ;; *) sdir=. ;; esac
       physical "${sdir:-/}" 2>/dev/null ||
         usage "the directory holding the docker socket must exist: $DOCKER_HOST"

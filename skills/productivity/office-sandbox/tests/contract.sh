@@ -28,6 +28,7 @@ nl='
 # with the expected prefix, and may run more than once.
 tmp=
 dot=
+nosock=
 # office-extend test images are named ct-<pid>-<n>, unique to this run;
 # remove_local_tags removes those and their temporary tags, nothing else.
 t=ct-$$-
@@ -51,6 +52,10 @@ cleanup() {
     "$HOME"/.office-contract-dot.?*) rm -rf -- "$dot" ;;
   esac
   dot=
+  case $nosock in
+    */office-contract-nosock.?*) rm -rf -- "$nosock" ;;
+  esac
+  nosock=
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -66,12 +71,25 @@ job=$jobs/job
 outside=$scratch/outside
 out=$scratch/out
 err=$scratch/err
-# An unreachable daemon: a socket path whose directory exists outside the
-# jobs directory but holds no socket. The scripts accept it, and docker then
-# fails to connect, so 125 means validation passed and docker was reached.
-nosock=$scratch/nosock
+mkdir "$jobs" "$job" "$outside" || exit 1
+# An unreachable daemon: a socket path whose directory exists but holds no
+# socket. The scripts accept it, and docker then fails to connect, so 125
+# means validation passed and docker was reached. The directory lies outside
+# HOME, so it is not inside any jobs directory a row forbids (HOME, a parent
+# of it, a dot-directory of it): only the rule a row tests can refuse it.
+nosock=$(mktemp -d "${TMPDIR:-/tmp}/office-contract-nosock.XXXXXX") || exit 1
+p=$(cd -P -- "$nosock" && /bin/pwd -P) || exit 1
+nosock=$p
+home_phys=$(cd -P -- "$HOME" && /bin/pwd -P) || exit 1
+case $nosock/ in
+  "$home_phys"/*)
+    rmdir -- "$nosock"
+    nosock=$(mktemp -d /tmp/office-contract-nosock.XXXXXX) || exit 1
+    p=$(cd -P -- "$nosock" && /bin/pwd -P) || exit 1
+    nosock=$p
+    ;;
+esac
 bad_host=unix://$nosock/docker.sock
-mkdir "$jobs" "$job" "$outside" "$nosock" || exit 1
 
 pass() { printf 'ok   %s\n' "$1"; }
 fail() {
@@ -266,7 +284,8 @@ ln -s "$job" "$outside/tojob"
 ln -s "$jobs" "$outside/tojobs"
 for h in "unix://$job/docker.sock" "unix://$jobs/docker.sock" \
   "unix://$outside/tojob/d.sock" "unix://$outside/tojobs/d.sock" \
-  unix:///nonexistent/x.sock unix://; do
+  unix:///nonexistent/x.sock unix:// "unix://$outside/" unix:/// \
+  "unix://$outside/sub/.." "unix://$outside/sub/."; do
   DOCKER_HOST=$h "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
   check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
@@ -543,6 +562,18 @@ check 'absent base outside the published repository: 2, no pull attempted' nopul
 PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
 rc=$?
 check 'office-run: absent image outside the published repository: 2, no pull attempted' nopull_ok
+# A socket directory named "-" is a relative path, never cd's "previous
+# directory" (dash's cd - would land in $OLDPWD, here the jobs directory, and
+# print it). There is no ./- here, so the value is refused.
+(cd -- "$outside" && OLDPWD=$jobs DOCKER_HOST=unix://-/d.sock exec "$shell" "$launcher" "$job" -- true) >"$out" 2>"$err"
+rc=$?
+check 'office-run: DOCKER_HOST=unix://-/d.sock with OLDPWD = jobs directory is refused with 2' [ "$rc" = 2 ]
+(cd -- "$outside" && OLDPWD=$jobs DOCKER_HOST=unix://-/d.sock exec "$shell" "$extender" "${t}3" apt:file) >"$out" 2>"$err"
+rc=$?
+check 'office-extend: DOCKER_HOST=unix://-/d.sock with OLDPWD = jobs directory is refused with 2' [ "$rc" = 2 ]
+(cd -- "$outside" && OLDPWD=$jobs DOCKER_HOST=$bad_host exec "$shell" "$launcher" - -- true) >"$out" 2>"$err"
+rc=$?
+check "JOBDIR '-' with OLDPWD = jobs directory is refused with 2" [ "$rc" = 2 ]
 # The DOCKER_HOST rule of 8e, seen from docker through the shim's host.log.
 # host_both NAME CHECK: run both scripts with DOCKER_HOST=$sockhost from the
 # current directory, then CHECK each.
@@ -563,8 +594,10 @@ host_both() {
 host_ok() { [ "$rc" = 125 ] && [ -s "$scratch/host.log" ] && ! grep -qvxF "$want" "$scratch/host.log"; }
 host_refused_ok() { [ "$rc" = 2 ] && ! grep -qF "$jobs/" "$scratch/host.log"; }
 # An existing outside directory, then "/." until the value is longer than
-# 1024 bytes, then "/../jobs/job": a path too long to resolve that names a
-# job directory once shortened. It is refused, and docker never sees it.
+# 1024 bytes, then "/../jobs/job": it names a job directory once shortened.
+# Where PATH_MAX is 1024 it is too long to resolve and the missing-directory
+# rule refuses it; where PATH_MAX is larger it resolves into the job and the
+# jobs-directory rule refuses it. Either way 2, and docker never sees it.
 sockhost=$outside
 while [ "${#sockhost}" -le 1024 ]; do sockhost=$sockhost/.; done
 sockhost=unix://$sockhost/../jobs/job/d.sock
