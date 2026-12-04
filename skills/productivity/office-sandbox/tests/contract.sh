@@ -222,6 +222,45 @@ env_nodocker HOME="$job" sh "$launcher" "$job" -- true
 check 'office-run: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
 env_nodocker HOME="$job" sh "$extender" "${t}h" apt:file
 check 'office-extend: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
+# 8e. The docker CLI's environment and PATH are cleaned before the first
+# external command (same rules in both scripts; the office-extend rows are
+# in 15a). plant FILE MARKER writes a script that only leaves MARKER.
+plant() {
+  printf '#!/bin/sh\n: >"%s"\nexit 0\n' "$2" >"$1" && chmod 755 "$1"
+}
+# DOCKER_CONFIG names a directory with a planted plugin and a context that
+# does not exist: if honoured, office-run would fail with 125 (or run it).
+dcrun=$scratch/dockerconfig-run
+mkdir -p "$dcrun/cli-plugins" || exit 1
+plant "$dcrun/cli-plugins/docker-buildx" "$scratch/dc-ran"
+printf '{"currentContext": "office-contract-none"}\n' >"$dcrun/config.json"
+DOCKER_CONFIG=$dcrun sh "$launcher" "$job" -- true >"$out" 2>"$err"
+rc=$?
+dcrun_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/dc-ran" ]; }
+check 'office-run: DOCKER_CONFIG is ignored (run works, planted plugin not run)' dcrun_ok
+for h in ssh://example.invalid tcp://192.0.2.1:2375; do
+  DOCKER_HOST=$h sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  rc=$?
+  check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
+  DOCKER_HOST=$h sh "$extender" "${t}h" apt:file >"$out" 2>"$err"
+  rc=$?
+  check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
+done
+# A fake docker in a job directory first on PATH, and one in the current
+# directory with "." first on PATH: neither runs, the real docker does.
+pathjob=$jobs/pathjob
+cwdfake=$scratch/cwdfake
+mkdir "$pathjob" "$cwdfake" || exit 1
+plant "$pathjob/docker" "$scratch/fake-ran"
+plant "$cwdfake/docker" "$scratch/fake-ran"
+fake_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/fake-ran" ]; }
+PATH=$pathjob:$PATH sh "$launcher" "$job" -- true >"$out" 2>"$err"
+rc=$?
+check 'office-run: fake docker in a job directory on PATH is not run' fake_ok
+(cd "$cwdfake" && PATH=.:$PATH exec sh "$launcher" "$job" -- true) >"$out" 2>"$err"
+rc=$?
+check 'office-run: fake docker in . on PATH is not run' fake_ok
+
 # Both scripts carry the same shared block of these rules.
 shared() { sed -n '/^# BEGIN shared rules/,/^# END shared rules/p' "$1"; }
 shared_ok() { [ -n "$(shared "$launcher")" ] && [ "$(shared "$launcher")" = "$(shared "$extender")" ]; }
@@ -404,7 +443,10 @@ env_nodocker sh "$scratch/lone/office-extend" "${t}3" apt:file
 check 'office-run missing next to office-extend is refused with 2' [ "$rc" = 2 ]
 # A base that is absent locally is pulled only from the published
 # repository. Docker is reachable here; a docker shim first on PATH logs
-# every subcommand, so the row shows that no pull was attempted.
+# every subcommand, so the row shows that no pull was attempted. The shim
+# lives outside the jobs directory, so the PATH rule keeps it: a caller who
+# can put a program on PATH outside the jobs directory already runs host
+# commands, which the scripts do not defend against (see their threat model).
 mkdir "$scratch/shim" || exit 1
 real_docker=$(command -v docker)
 # shellcheck disable=SC2016 # "$*" and "$@" are expanded by the shim
@@ -424,6 +466,15 @@ if printf 'FROM %s\nLABEL %s=\n' "$image" "$label" |
   extend_img "$probe_image" "${t}3" apt:file
 fi
 check 'base without the contract label is refused with 2' [ "$rc" = 2 ]
+# The PATH rule of 8e for office-extend, on the same unlabeled base: the
+# real docker must report the missing label, and the fake must not run.
+fakeext_ok() { [ "$rc" = 2 ] && grep -q 'does not carry' "$err" && [ ! -e "$scratch/fake-ran" ]; }
+PATH=$pathjob:$PATH OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" "${t}3" apt:file >"$out" 2>"$err"
+rc=$?
+check 'office-extend: fake docker in a job directory on PATH is not run' fakeext_ok
+(cd "$cwdfake" && PATH=.:$PATH OFFICE_SANDBOX_IMAGE=$probe_image exec sh "$extender" "${t}3" apt:file) >"$out" 2>"$err"
+rc=$?
+check 'office-extend: fake docker in . on PATH is not run' fakeext_ok
 rc=-
 check 'refused calls created no image' no_leftovers ''
 
@@ -499,6 +550,17 @@ fi
 check 'SIGTERM during the build gives 143' [ "$rc" = 143 ]
 rc=-
 check 'SIGTERM during the build leaves nothing behind' no_leftovers "$i12"
+
+# 15f. The reviewer's DOCKER_CONFIG experiment: a planted docker-buildx in
+# DOCKER_CONFIG/cli-plugins would run during the build. A real (cached)
+# apt:file build runs, so the row shows the plugin is not used even when the
+# build happens; the image is removed below with the other test images.
+dcbuild=$scratch/dockerconfig-build
+mkdir -p "$dcbuild/cli-plugins" || exit 1
+plant "$dcbuild/cli-plugins/docker-buildx" "$scratch/dc-ran"
+DOCKER_CONFIG=$dcbuild OFFICE_SANDBOX_IMAGE=$image sh "$extender" "${t}6" apt:file >"$out" 2>"$err"
+rc=$?
+check 'office-extend: DOCKER_CONFIG is ignored (build works, planted plugin not run)' dcrun_ok
 
 remove_local_tags
 check "this run's test images office-sandbox-local:$t* are removed" [ -z "$(local_tags)" ]

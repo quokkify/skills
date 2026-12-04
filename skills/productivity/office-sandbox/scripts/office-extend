@@ -15,6 +15,14 @@
 # arguments, HOME, jobs directory, base image, or office-run missing; 125
 # docker is unavailable, the build failed or the self-test could not run;
 # 1 the new image failed its self-test (it is removed).
+#
+# Threat model: these scripts defend against (a) argument and environment
+# values that are mangled or injected, and (b) state planted by code that ran
+# inside a container, which can write on the host only inside the jobs
+# directory. They do not defend against a caller that can already run
+# arbitrary host commands; such a caller needs no launcher. Hence HOME must
+# be the account's home, and PATH and the docker CLI's environment are
+# cleaned before the first external command (see the shared block below).
 set -u
 unset CDPATH
 LC_ALL=C
@@ -72,7 +80,8 @@ has_ancestor() {
   done
   return 1
 }
-# check_home_and_jobs: set $home and $root, both resolved, or refuse through
+# check_home_and_jobs: set $home and $root, both resolved, and clean the
+# environment for the external commands that follow, or refuse through
 # usage. HOME must resolve (fail closed). The docker CLI runs plugins and
 # reads its configuration from $HOME/.docker, so when the account database
 # names an existing directory, HOME must be that directory; with no answer
@@ -80,21 +89,28 @@ has_ancestor() {
 # path, never through PATH. The jobs directory
 # ${OFFICE_JOBS_DIR:-$HOME/work/office} must exist and must be neither /,
 # nor the home directory, nor a parent of it (so HOME never lies inside it).
+# PATH keeps only absolute entries that resolve to a directory outside the
+# jobs directory. The docker CLI gets no caller-chosen configuration, plugin
+# or builder directory, context, credentials, hooks, TLS material, build
+# frontend or source policy, and DOCKER_HOST only as a unix:// socket.
 check_home_and_jobs() {
   [ -n "${HOME:-}" ] || usage "HOME is not set"
   physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
   home=$resolved
   acct=
+  for id_tool in /usr/bin/id /bin/id; do
+    if [ -x "$id_tool" ]; then break; fi
+  done
   for tool in /usr/bin/getent /bin/getent; do
     if [ -x "$tool" ]; then
-      acct=$("$tool" passwd "$(/usr/bin/id -u)" 2>/dev/null)
+      acct=$("$tool" passwd "$("$id_tool" -u)" 2>/dev/null)
       acct=${acct#*:*:*:*:*:}
       acct=${acct%%:*}
       break
     fi
   done
   if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
-    acct=$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory 2>/dev/null)
+    acct=$(/usr/bin/dscl . -read "/Users/$("$id_tool" -un)" NFSHomeDirectory 2>/dev/null)
     acct=${acct#NFSHomeDirectory:}
     acct=${acct#"${acct%%[! "$nl"]*}"}
   fi
@@ -109,6 +125,27 @@ check_home_and_jobs() {
   if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
     usage "jobs directory must not be the home directory $home or a parent of it"
   fi
+  safe=
+  rest=${PATH:-}:
+  while [ -n "$rest" ]; do
+    entry=${rest%%:*}
+    rest=${rest#*:}
+    case $entry in /*) ;; *) continue ;; esac
+    physical "$entry" 2>/dev/null || continue
+    if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then continue; fi
+    safe=${safe:+$safe:}$entry
+  done
+  [ -n "$safe" ] || usage "PATH has no absolute entry outside the jobs directory"
+  PATH=$safe
+  export PATH
+  unset DOCKER_CONFIG DOCKER_CONTEXT DOCKER_CLI_HOOKS DOCKER_AUTH_CONFIG \
+    DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY BUILDX_CONFIG BUILDX_BUILDER \
+    BUILDKIT_HOST BUILDKIT_SYNTAX EXPERIMENTAL_BUILDKIT_SOURCE_POLICY
+  case ${DOCKER_HOST:-} in
+    '') unset DOCKER_HOST ;;
+    unix://?*) ;;
+    *) usage "DOCKER_HOST must be a unix:// socket" ;;
+  esac
 }
 # END shared rules for HOME and the jobs directory.
 
@@ -149,6 +186,10 @@ case $base in
 esac
 [ "$base" != "$REPO:$name" ] || usage "OFFICE_SANDBOX_IMAGE must not be $REPO:$name itself"
 
+# HOME, the jobs directory (for the self-test) and a clean environment,
+# before any external command.
+check_home_and_jobs
+
 # The sibling office-run, found through any symbolic links to this script.
 self=$0
 i=0
@@ -166,9 +207,6 @@ here=$(cd -P -- "${dir:-/}" && pwd -P) || usage "cannot locate the directory of 
 if [ ! -f "$here/office-run" ] || [ ! -r "$here/office-run" ]; then
   usage "office-run is not next to office-extend in $here"
 fi
-
-# HOME and the jobs directory (for the self-test), before any docker call.
-check_home_and_jobs
 
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
   fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
