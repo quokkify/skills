@@ -52,6 +52,6 @@ Every entry below is stored once at `skills/<category>/<name>/SKILL.md` and can 
 
 ## productivity
 
-- [`office-sandbox`](../skills/productivity/office-sandbox/SKILL.md) — open untrusted docx, xlsx, pptx, and PDF files only inside a disposable no-network container: recalculate, convert, render, and extend the image safely.
+- [`office-sandbox`](../skills/productivity/office-sandbox/SKILL.md) — process untrusted office documents and PDFs in a disposable no-network container.
 
 Provider-specific references are included only when they document public contracts or reusable failure modes. Personal, account, infrastructure, and private-project evidence is excluded.
