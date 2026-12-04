@@ -2,11 +2,14 @@
 # Contract test for office-run and office-extend: runs the real scripts against
 # the real docker daemon and checks behaviour, never the text of the docker
 # flags. The office-extend rows build images and need network for the build.
-# Usage: OFFICE_SANDBOX_IMAGE=<image> sh tests/contract.sh
-# The image defaults to the launcher's own default. Exit status: 0 when every
-# check passes, 1 otherwise.
+# Usage: OFFICE_SANDBOX_IMAGE=<image> [OFFICE_CONTRACT_SH=<shell>] <shell> tests/contract.sh
+# The image defaults to the launcher's own default. OFFICE_CONTRACT_SH is the
+# shell that runs the scripts under test (default sh); set it to the shell
+# that runs this test so both are exercised by the same interpreter. Exit
+# status: 0 when every check passes, 1 otherwise.
 set -u
 
+shell=${OFFICE_CONTRACT_SH:-sh}
 here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
 launcher=$here/../scripts/office-run
 extender=$here/../scripts/office-extend
@@ -20,10 +23,12 @@ nl='
 
 # The scratch area sits under $HOME so that a jobs directory wrongly accepted
 # as $HOME (or a parent of it) would let a run through, and the rows that
-# forbid it can tell the difference.
+# forbid it can tell the difference. Its name does not start with a dot: a
+# jobs directory inside a dot-directory of the home directory is refused.
 # Traps go in first; cleanup removes only a directory that mktemp created
 # with the expected prefix, and may run more than once.
 tmp=
+dot=
 # office-extend test images are named ct-<pid>-<n>, unique to this run;
 # remove_local_tags removes those and their temporary tags, nothing else.
 t=ct-$$-
@@ -40,15 +45,19 @@ cleanup() {
   docker rmi -f "$probe_image" >/dev/null 2>&1
   remove_local_tags
   case $tmp in
-    "$HOME"/.office-contract.?*) rm -rf -- "$tmp" ;;
+    "$HOME"/office-contract.?*) rm -rf -- "$tmp" ;;
   esac
   tmp=
+  case $dot in
+    "$HOME"/.office-contract-dot.?*) rm -rf -- "$dot" ;;
+  esac
+  dot=
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-tmp=$(mktemp -d "$HOME/.office-contract.XXXXXX") || exit 1
+tmp=$(mktemp -d "$HOME/office-contract.XXXXXX") || exit 1
 scratch=$(cd -P -- "$tmp" && /bin/pwd -P) || exit 1
 
 jobs=$scratch/jobs
@@ -75,7 +84,7 @@ check() {
 # launch ARGS...: run the launcher in the background so its pid is known,
 # then wait for it. Sets pid and rc; stdout and stderr go to $out and $err.
 launch() {
-  sh "$launcher" "$@" >"$out" 2>"$err" &
+  "$shell" "$launcher" "$@" >"$out" 2>"$err" &
   pid=$!
   wait "$pid"
   rc=$?
@@ -83,10 +92,10 @@ launch() {
 # launch_nodocker ARGS...: the same with an unreachable docker daemon, so
 # any attempt to start a container fails with 125 instead of running.
 launch_nodocker() {
-  DOCKER_HOST=$bad_host sh "$launcher" "$@" >"$out" 2>"$err"
+  DOCKER_HOST=$bad_host "$shell" "$launcher" "$@" >"$out" 2>"$err"
   rc=$?
 }
-# env_nodocker VAR=VALUE... sh "$launcher" ARGS...: the same through env(1),
+# env_nodocker VAR=VALUE... "$shell" "$launcher" ARGS...: the same through env(1),
 # for rows that change other variables (HOME, OFFICE_JOBS_DIR).
 env_nodocker() {
   env DOCKER_HOST="$bad_host" "$@" >"$out" 2>"$err"
@@ -167,7 +176,7 @@ done
 top=/$(printf '%s' "$scratch" | cut -d/ -f2)
 for pair in "$HOME|$scratch" "/|$top" "$(dirname -- "$HOME")|$HOME"; do
   root=${pair%%|*}
-  env_nodocker OFFICE_JOBS_DIR="$root" sh "$launcher" "${pair#*|}" -- true
+  env_nodocker OFFICE_JOBS_DIR="$root" "$shell" "$launcher" "${pair#*|}" -- true
   check "OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
 done
 
@@ -175,7 +184,7 @@ done
 # HOME must be that directory (/tmp is outside the real home, so only the
 # account-database rule refuses these rows). The lookup uses the same tools,
 # by the same absolute paths, as the scripts.
-env_nodocker HOME=/nonexistent sh "$launcher" "$job" -- true
+env_nodocker HOME=/nonexistent "$shell" "$launcher" "$job" -- true
 check 'HOME=/nonexistent is refused with 2' [ "$rc" = 2 ]
 acct=
 for tool in /usr/bin/getent /bin/getent; do
@@ -189,9 +198,9 @@ if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
 fi
 has_acct() { [ -n "$acct" ] && [ "$acct" -ef "$HOME" ]; }
 if has_acct; then
-  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$HOME" sh "$launcher" "$scratch" -- true
+  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$HOME" "$shell" "$launcher" "$scratch" -- true
   check 'unrelated HOME, jobs directory = real home: refused with 2' [ "$rc" = 2 ]
-  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$(dirname -- "$HOME")" sh "$launcher" "$HOME" -- true
+  env_nodocker HOME=/tmp OFFICE_JOBS_DIR="$(dirname -- "$HOME")" "$shell" "$launcher" "$HOME" -- true
   check 'unrelated HOME, jobs directory = parent of real home: refused with 2' [ "$rc" = 2 ]
 else
   skip 'account-database rows: no getent/dscl home matching HOME here'
@@ -208,19 +217,19 @@ printf '#!/bin/sh\n: >"%s"\nexit 1\n' "$marker" >"$fakehome/.docker/cli-plugins/
 chmod 755 "$fakehome/.docker/cli-plugins/docker-buildx"
 planted_ok() { [ "$rc" = 2 ] && [ ! -e "$marker" ]; }
 if has_acct; then
-  HOME=$fakehome sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  HOME=$fakehome "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
   check 'office-run: HOME with a planted docker plugin is refused with 2' planted_ok
-  HOME=$fakehome OFFICE_SANDBOX_IMAGE=$image sh "$extender" "${t}h" apt:no-such-package-xyz >"$out" 2>"$err"
+  HOME=$fakehome OFFICE_SANDBOX_IMAGE=$image "$shell" "$extender" "${t}h" apt:no-such-package-xyz >"$out" 2>"$err"
   rc=$?
   check 'office-extend: HOME with a planted docker plugin is refused with 2, plugin not run' planted_ok
 else
   skip 'planted-plugin HOME rows: no getent/dscl home matching HOME here'
 fi
 # HOME inside the jobs directory (a job directory) is refused in every case.
-env_nodocker HOME="$job" sh "$launcher" "$job" -- true
+env_nodocker HOME="$job" "$shell" "$launcher" "$job" -- true
 check 'office-run: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
-env_nodocker HOME="$job" sh "$extender" "${t}h" apt:file
+env_nodocker HOME="$job" "$shell" "$extender" "${t}h" apt:file
 check 'office-extend: HOME = a job directory is refused with 2' [ "$rc" = 2 ]
 # 8e. The docker CLI's environment and PATH are cleaned before the first
 # external command (same rules in both scripts; the office-extend rows are
@@ -234,24 +243,26 @@ dcrun=$scratch/dockerconfig-run
 mkdir -p "$dcrun/cli-plugins" || exit 1
 plant "$dcrun/cli-plugins/docker-buildx" "$scratch/dc-ran"
 printf '{"currentContext": "office-contract-none"}\n' >"$dcrun/config.json"
-DOCKER_CONFIG=$dcrun sh "$launcher" "$job" -- true >"$out" 2>"$err"
+DOCKER_CONFIG=$dcrun "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
 rc=$?
 dcrun_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/dc-ran" ]; }
 check 'office-run: DOCKER_CONFIG is ignored (run works, planted plugin not run)' dcrun_ok
 for h in ssh://example.invalid tcp://192.0.2.1:2375; do
-  DOCKER_HOST=$h sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  DOCKER_HOST=$h "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
   check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
-  DOCKER_HOST=$h sh "$extender" "${t}h" apt:file >"$out" 2>"$err"
+  DOCKER_HOST=$h "$shell" "$extender" "${t}h" apt:file >"$out" 2>"$err"
   rc=$?
   check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
 done
-# A unix socket inside a job directory could be served by the job itself.
-for h in "unix://$job/docker.sock" "unix://$jobs/docker.sock"; do
-  DOCKER_HOST=$h sh "$launcher" "$job" -- true >"$out" 2>"$err"
+# A unix socket inside a job directory could be served by the job itself,
+# also one whose directory does not exist yet: a job could create it.
+for h in "unix://$job/docker.sock" "unix://$jobs/docker.sock" \
+  "unix://$job/nosuch/d.sock"; do
+  DOCKER_HOST=$h "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
   check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
-  DOCKER_HOST=$h sh "$extender" "${t}h" apt:file >"$out" 2>"$err"
+  DOCKER_HOST=$h "$shell" "$extender" "${t}h" apt:file >"$out" 2>"$err"
   rc=$?
   check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
 done
@@ -263,12 +274,62 @@ mkdir "$pathjob" "$cwdfake" || exit 1
 plant "$pathjob/docker" "$scratch/fake-ran"
 plant "$cwdfake/docker" "$scratch/fake-ran"
 fake_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/fake-ran" ]; }
-PATH=$pathjob:$PATH sh "$launcher" "$job" -- true >"$out" 2>"$err"
+PATH=$pathjob:$PATH "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
 rc=$?
 check 'office-run: fake docker in a job directory on PATH is not run' fake_ok
-(cd "$cwdfake" && PATH=.:$PATH exec sh "$launcher" "$job" -- true) >"$out" 2>"$err"
+(cd "$cwdfake" && PATH=.:$PATH exec "$shell" "$launcher" "$job" -- true) >"$out" 2>"$err"
 rc=$?
 check 'office-run: fake docker in . on PATH is not run' fake_ok
+# A PATH entry that is a symbolic link inside a job directory, pointing
+# outside the jobs directory, is kept only in its resolved form: a job could
+# swap the link between the check and the use. The docker behind the link
+# leaves a marker only when it is reached through the in-job spelling, then
+# runs the real docker.
+real_docker=$(command -v docker)
+linkjob=$jobs/linkjob
+mkdir "$linkjob" "$outside/bin" || exit 1
+ln -s "$outside/bin" "$linkjob/bin"
+# shellcheck disable=SC2016 # $0 and $@ are expanded by the planted docker
+printf '#!/bin/sh\ncase $0 in "%s"/*) : >"%s" ;; esac\nexec "%s" "$@"\n' \
+  "$linkjob/bin" "$scratch/link-ran" "$real_docker" >"$outside/bin/docker"
+chmod 755 "$outside/bin/docker"
+link_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/link-ran" ]; }
+PATH=$linkjob/bin:$PATH "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
+rc=$?
+check 'office-run: PATH entry linked from a job directory is used only resolved' link_ok
+# A PATH entry whose resolved form contains ":" is dropped: kept, it would
+# split into a relative entry that finds a fake docker in the current
+# directory.
+mkdir "$outside/q:colonbin" "$cwdfake/colonbin" || exit 1
+ln -s "$outside/q:colonbin" "$outside/colonlink"
+plant "$cwdfake/colonbin/docker" "$scratch/colon-ran"
+(cd "$cwdfake" && PATH=$outside/colonlink:$PATH exec "$shell" "$launcher" "$job" -- true) >"$out" 2>"$err"
+rc=$?
+colon_ok() { [ "$rc" = 0 ] && [ ! -e "$scratch/colon-ran" ]; }
+check 'office-run: PATH entry resolving to a name with ":" is dropped' colon_ok
+
+# 8f. A jobs directory that is, or lies inside, a dot-directory of the home
+# directory (or ~/Library) is refused: with jobs in ~/.docker, a job named
+# cli-plugins would let contained code plant a docker plugin. Docker is
+# reachable in the first row, so only this rule refuses it, and the file the
+# command would write never appears.
+dot=$(mktemp -d "$HOME/.office-contract-dot.XXXXXX") || exit 1
+mkdir "$dot/cli-plugins" "$dot/inner" "$dot/inner/job" || exit 1
+OFFICE_JOBS_DIR=$dot "$shell" "$launcher" "$dot/cli-plugins" -- touch /data/docker-buildx >"$out" 2>"$err"
+rc=$?
+dot_ok() { [ "$rc" = 2 ] && [ ! -e "$dot/cli-plugins/docker-buildx" ]; }
+check 'office-run: jobs directory = a dot-directory of HOME is refused with 2, nothing planted' dot_ok
+env_nodocker OFFICE_JOBS_DIR="$dot/inner" "$shell" "$launcher" "$dot/inner/job" -- true
+check 'office-run: jobs directory inside a dot-directory of HOME is refused with 2' [ "$rc" = 2 ]
+env_nodocker OFFICE_JOBS_DIR="$dot" "$shell" "$extender" "${t}h" apt:file
+check 'office-extend: jobs directory = a dot-directory of HOME is refused with 2' [ "$rc" = 2 ]
+library_child=$HOME/Library/Caches
+if [ -d "$library_child" ]; then
+  env_nodocker OFFICE_JOBS_DIR="$HOME/Library" "$shell" "$launcher" "$library_child" -- true
+  check 'office-run: jobs directory = HOME/Library is refused with 2' [ "$rc" = 2 ]
+else
+  skip "Library row: $library_child does not exist here"
+fi
 
 # Both scripts carry the same shared block of these rules.
 shared() { sed -n '/^# BEGIN shared rules/,/^# END shared rules/p' "$1"; }
@@ -285,7 +346,7 @@ if [ "$home_up" != "$HOME" ] && [ -d "$home_up" ] && [ "$home_up" -ef "$HOME" ];
     check "case variant JOBDIR '$bad' is refused with 2" [ "$rc" = 2 ]
   done
   # JOBDIR spelled the same way, so only an identity check refuses it.
-  env_nodocker OFFICE_JOBS_DIR="$home_up" sh "$launcher" "$(upper "$scratch")" -- true
+  env_nodocker OFFICE_JOBS_DIR="$home_up" "$shell" "$launcher" "$(upper "$scratch")" -- true
   check "case variant OFFICE_JOBS_DIR '$home_up' is refused with 2" [ "$rc" = 2 ]
   mkdir "$jobs/casejob"
   launch "$(upper "$jobs/casejob")" -- touch /data/out.txt
@@ -315,9 +376,9 @@ odd_ok() { [ "$rc" = 0 ] && [ -f "$odd/out.txt" ]; }
 check 'JOBDIR with space and Cyrillic works' odd_ok
 
 # 11. Concurrent runs do not interfere: one watchdog kills only its container.
-sh "$launcher" --timeout 2 "$job" -- sleep 5 >/dev/null 2>"$err" &
+"$shell" "$launcher" --timeout 2 "$job" -- sleep 5 >/dev/null 2>"$err" &
 p1=$!
-sh "$launcher" "$job" -- sleep 5 >/dev/null 2>"$scratch/err2" &
+"$shell" "$launcher" "$job" -- sleep 5 >/dev/null 2>"$scratch/err2" &
 p2=$!
 wait "$p1"
 rc1=$?
@@ -335,7 +396,7 @@ check 'unreachable docker gives 125 with one stderr line' docker_down_ok
 rc=build
 if printf 'FROM %s\nLABEL %s=999\n' "$image" "$label" |
   docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
-  OFFICE_SANDBOX_IMAGE=$probe_image sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  OFFICE_SANDBOX_IMAGE=$probe_image "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
 fi
 check 'contract label mismatch gives 3' [ "$rc" = 3 ]
@@ -355,7 +416,7 @@ for sig in TERM INT HUP; do
         ;;
     esac
   fi
-  sh "$launcher" "$job" -- sleep 60 >/dev/null 2>"$err" &
+  "$shell" "$launcher" "$job" -- sleep 60 >/dev/null 2>"$err" &
   pid=$!
   set +m
   i=0
@@ -380,7 +441,7 @@ done
 # only. Its scratch directories go to a private TMPDIR so leftovers show.
 # Test images are named ${t}<n> ($t is unique to this run).
 extend() {
-  sh "$extender" "$@" >"$out" 2>"$err"
+  "$shell" "$extender" "$@" >"$out" 2>"$err"
   rc=$?
 }
 # extend_img IMAGE ARGS... and launch_img IMAGE ARGS...: the same with
@@ -389,19 +450,19 @@ extend() {
 extend_img() {
   img=$1
   shift
-  OFFICE_SANDBOX_IMAGE=$img sh "$extender" "$@" >"$out" 2>"$err"
+  OFFICE_SANDBOX_IMAGE=$img "$shell" "$extender" "$@" >"$out" 2>"$err"
   rc=$?
 }
 launch_img() {
   img=$1
   shift
-  OFFICE_SANDBOX_IMAGE=$img sh "$launcher" "$@" >"$out" 2>"$err" &
+  OFFICE_SANDBOX_IMAGE=$img "$shell" "$launcher" "$@" >"$out" 2>"$err" &
   pid=$!
   wait "$pid"
   rc=$?
 }
 extend_nodocker() {
-  DOCKER_HOST=$bad_host sh "$extender" "$@" >"$out" 2>"$err"
+  DOCKER_HOST=$bad_host "$shell" "$extender" "$@" >"$out" 2>"$err"
   rc=$?
 }
 image_id() { docker image inspect --format '{{.Id}}' -- "$1" 2>/dev/null; }
@@ -436,19 +497,19 @@ done
 extend_nodocker "${t}3"
 check 'no SPEC is refused with 2' [ "$rc" = 2 ]
 for bad in -x "x${nl}RUN id" 'x AS y' "office-sandbox-local:${t}3"; do
-  env_nodocker OFFICE_SANDBOX_IMAGE="$bad" sh "$extender" "${t}3" apt:file
+  env_nodocker OFFICE_SANDBOX_IMAGE="$bad" "$shell" "$extender" "${t}3" apt:file
   check "base image '$bad' is refused with 2" [ "$rc" = 2 ]
 done
-env_nodocker OFFICE_JOBS_DIR="$scratch/missing" sh "$extender" "${t}3" apt:file
+env_nodocker OFFICE_JOBS_DIR="$scratch/missing" "$shell" "$extender" "${t}3" apt:file
 check 'missing jobs directory is refused with 2' [ "$rc" = 2 ]
 # The jobs-directory rules of office-run apply before the build.
 for root in / "$HOME" "$(dirname -- "$HOME")"; do
-  env_nodocker OFFICE_JOBS_DIR="$root" sh "$extender" "${t}3" apt:file
+  env_nodocker OFFICE_JOBS_DIR="$root" "$shell" "$extender" "${t}3" apt:file
   check "office-extend: OFFICE_JOBS_DIR '$root' is refused with 2" [ "$rc" = 2 ]
 done
 # A copy of office-extend without office-run next to it.
 mkdir "$scratch/lone" && cp "$extender" "$scratch/lone/office-extend"
-env_nodocker sh "$scratch/lone/office-extend" "${t}3" apt:file
+env_nodocker "$shell" "$scratch/lone/office-extend" "${t}3" apt:file
 check 'office-run missing next to office-extend is refused with 2' [ "$rc" = 2 ]
 # A base that is absent locally is pulled only from the published
 # repository. Docker is reachable here; a docker shim first on PATH logs
@@ -457,17 +518,21 @@ check 'office-run missing next to office-extend is refused with 2' [ "$rc" = 2 ]
 # can put a program on PATH outside the jobs directory already runs host
 # commands, which the scripts do not defend against (see their threat model).
 mkdir "$scratch/shim" || exit 1
-real_docker=$(command -v docker)
 # shellcheck disable=SC2016 # "$*" and "$@" are expanded by the shim
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$scratch/docker.log" "$real_docker" >"$scratch/shim/docker"
 chmod 755 "$scratch/shim/docker"
-PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 sh "$extender" "${t}3" apt:file >"$out" 2>"$err"
+PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
 rc=$?
 nopull_ok() {
   [ "$rc" = 2 ] && grep -q '^image inspect' "$scratch/docker.log" &&
     ! grep -q pull "$scratch/docker.log"
 }
 check 'absent base outside the published repository: 2, no pull attempted' nopull_ok
+# office-run follows the same rule for its image.
+: >"$scratch/docker.log"
+PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
+rc=$?
+check 'office-run: absent image outside the published repository: 2, no pull attempted' nopull_ok
 # A local base without the contract label is refused before any build.
 rc=build
 if printf 'FROM %s\nLABEL %s=\n' "$image" "$label" |
@@ -478,12 +543,16 @@ check 'base without the contract label is refused with 2' [ "$rc" = 2 ]
 # The PATH rule of 8e for office-extend, on the same unlabeled base: the
 # real docker must report the missing label, and the fake must not run.
 fakeext_ok() { [ "$rc" = 2 ] && grep -q 'does not carry' "$err" && [ ! -e "$scratch/fake-ran" ]; }
-PATH=$pathjob:$PATH OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" "${t}3" apt:file >"$out" 2>"$err"
+PATH=$pathjob:$PATH OFFICE_SANDBOX_IMAGE=$probe_image "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
 rc=$?
 check 'office-extend: fake docker in a job directory on PATH is not run' fakeext_ok
-(cd "$cwdfake" && PATH=.:$PATH OFFICE_SANDBOX_IMAGE=$probe_image exec sh "$extender" "${t}3" apt:file) >"$out" 2>"$err"
+(cd "$cwdfake" && PATH=.:$PATH OFFICE_SANDBOX_IMAGE=$probe_image exec "$shell" "$extender" "${t}3" apt:file) >"$out" 2>"$err"
 rc=$?
 check 'office-extend: fake docker in . on PATH is not run' fakeext_ok
+linkext_ok() { [ "$rc" = 2 ] && grep -q 'does not carry' "$err" && [ ! -e "$scratch/link-ran" ]; }
+PATH=$linkjob/bin:$PATH OFFICE_SANDBOX_IMAGE=$probe_image "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
+rc=$?
+check 'office-extend: PATH entry linked from a job directory is used only resolved' linkext_ok
 rc=-
 check 'refused calls created no image' no_leftovers ''
 
@@ -492,7 +561,7 @@ check 'refused calls created no image' no_leftovers ''
 # first build runs through a symbolic link to office-extend, with a trailing
 # slash on OFFICE_JOBS_DIR.
 mkdir "$scratch/bin" && ln -s "$extender" "$scratch/bin/office-extend"
-OFFICE_JOBS_DIR=$jobs/ sh "$scratch/bin/office-extend" "${t}1" apt:file >"$out" 2>"$err"
+OFFICE_JOBS_DIR=$jobs/ "$shell" "$scratch/bin/office-extend" "${t}1" apt:file >"$out" 2>"$err"
 rc=$?
 ext_ok() { [ "$rc" = 0 ] && [ "$(cat "$out")" = "$i1" ]; }
 check 'office-extend (via a symlink) NAME apt:file prints exactly the image' ext_ok
@@ -535,7 +604,7 @@ check 'failed self-test leaves the existing image untouched' [ "$(image_id "$i1"
 mkdir "$scratch/fake" && cp "$extender" "$scratch/fake/office-extend" &&
   printf '#!/bin/sh\nexit "$OFFICE_TEST_RC"\n' >"$scratch/fake/office-run"
 for pair in 125:125 3:1; do
-  OFFICE_TEST_RC=${pair%:*} sh "$scratch/fake/office-extend" "${t}1" apt:file >"$out" 2>"$err"
+  OFFICE_TEST_RC=${pair%:*} "$shell" "$scratch/fake/office-extend" "${t}1" apt:file >"$out" 2>"$err"
   rc=$?
   check "office-run exit ${pair%:*} during the self-test gives ${pair#*:}" [ "$rc" = "${pair#*:}" ]
 done
@@ -549,7 +618,7 @@ if {
   printf 'FROM %s\nLABEL org.quokkify.office-sandbox.test=%s\nUSER 0\n' "$image" "$$"
   printf '%s\n' "RUN printf '#!/bin/sh\\nsleep 60\\n' >/usr/local/bin/apt-get && chmod 755 /usr/local/bin/apt-get"
 } | docker build -q -t "$probe_image" - >/dev/null 2>"$err"; then
-  OFFICE_SANDBOX_IMAGE=$probe_image sh "$extender" "${t}5" apt:file >/dev/null 2>"$err" &
+  OFFICE_SANDBOX_IMAGE=$probe_image "$shell" "$extender" "${t}5" apt:file >/dev/null 2>"$err" &
   pid=$!
   sleep 5
   kill -TERM "$pid" 2>/dev/null
@@ -567,7 +636,7 @@ check 'SIGTERM during the build leaves nothing behind' no_leftovers "$i12"
 dcbuild=$scratch/dockerconfig-build
 mkdir -p "$dcbuild/cli-plugins" || exit 1
 plant "$dcbuild/cli-plugins/docker-buildx" "$scratch/dc-ran"
-DOCKER_CONFIG=$dcbuild OFFICE_SANDBOX_IMAGE=$image sh "$extender" "${t}6" apt:file >"$out" 2>"$err"
+DOCKER_CONFIG=$dcbuild OFFICE_SANDBOX_IMAGE=$image "$shell" "$extender" "${t}6" apt:file >"$out" 2>"$err"
 rc=$?
 check 'office-extend: DOCKER_CONFIG is ignored (build works, planted plugin not run)' dcrun_ok
 

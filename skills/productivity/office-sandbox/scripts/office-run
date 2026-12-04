@@ -8,8 +8,10 @@
 #   which is also the working directory.
 #   --timeout  seconds, 1..1800, default 300.
 #   --memory   <n>m or <n>g, 64m..2048m, default 768m.
-#   OFFICE_SANDBOX_IMAGE overrides the image.
-# Exit codes: the command's own code; 2 bad arguments or JOBDIR; 3 the image's
+#   OFFICE_SANDBOX_IMAGE overrides the image; only the published repository
+#   is pulled when the image is absent.
+# Exit codes: the command's own code; 2 bad arguments, JOBDIR, environment, or
+# an absent image outside the published repository; 3 the image's
 # contract label does not match this launcher; 124 timeout; 125 docker is
 # unavailable, could not start the container, or the watchdog failed;
 # 137 killed, likely out of memory.
@@ -22,15 +24,21 @@
 # values that are mangled or injected, and (b) state planted by code that ran
 # inside a container, which can write on the host only inside the jobs
 # directory. They do not defend against a caller that can already run
-# arbitrary host commands; such a caller needs no launcher. Hence HOME must
-# be the account's home, and PATH and the docker CLI's environment are
+# arbitrary host commands; such a caller needs no launcher. Trusted
+# configuration of the person who set up the machine: the location of the
+# jobs directory (OFFICE_JOBS_DIR), an image named by OFFICE_SANDBOX_IMAGE
+# that is already present locally, and PATH entries outside the jobs
+# directory. Loader variables (LD_*, DYLD_*) are out of scope: the shell that
+# runs this script is loaded before the script can check anything. Hence HOME
+# must be the account's home, and PATH and the docker CLI's environment are
 # cleaned before the first external command (see the shared block below).
 set -u
 unset CDPATH
 
 CONTRACT=1
 LABEL=org.quokkify.office-sandbox.contract
-image=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
+PUBLISHED=ghcr.io/quokkify/office-sandbox
+image=${OFFICE_SANDBOX_IMAGE:-$PUBLISHED:office}
 timeout=300
 memory=768m
 
@@ -73,12 +81,21 @@ has_ancestor() {
 # from the database HOME alone is used. The database tools run by absolute
 # path, never through PATH. The jobs directory
 # ${OFFICE_JOBS_DIR:-$HOME/work/office} must exist and must be neither /,
-# nor the home directory, nor a parent of it (so HOME never lies inside it).
+# nor the home directory, nor a parent of it (so HOME never lies inside it),
+# nor be or lie inside a dot-directory of the home directory or its Library,
+# where host programs find configuration and plugins (a job named
+# cli-plugins in ~/.docker would be a docker plugin directory).
 # PATH keeps only absolute entries that resolve to a directory outside the
-# jobs directory. The docker CLI gets no caller-chosen configuration, plugin
-# or builder directory, context, credentials, hooks, TLS material, build
-# frontend or source policy, and DOCKER_HOST only as a unix:// socket
-# outside the jobs directory, where a job could pose as the daemon.
+# jobs directory, in their resolved form (a link inside a job could be
+# swapped after the check), and drops a resolved form that contains ":".
+# The docker CLI gets no caller-chosen configuration, plugin or builder
+# directory, context, credentials, hooks, TLS material, build frontend or
+# source policy. DOCKER_HOST must be a unix:// socket, where a job could
+# otherwise pose as the daemon: when the socket's directory resolves, it must
+# lie outside the jobs directory and docker gets the resolved form; when it
+# does not exist, its nearest existing ancestor must lie outside the jobs
+# directory (a job could create the rest), and docker reports the socket
+# missing.
 check_home_and_jobs() {
   [ -n "${HOME:-}" ] || usage "HOME is not set"
   physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
@@ -111,6 +128,18 @@ check_home_and_jobs() {
   if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
     usage "jobs directory must not be the home directory $home or a parent of it"
   fi
+  d=$root
+  while [ "$d" != / ]; do
+    p=${d%/*}
+    [ -n "$p" ] || p=/
+    if [ "$p" -ef "$home" ]; then
+      case ${d##*/} in
+        .*) usage "jobs directory must not be or lie inside $d, a dot-directory of the home directory" ;;
+      esac
+      [ ! "$d" -ef "$home/Library" ] || usage "jobs directory must not be or lie inside $d"
+    fi
+    d=$p
+  done
   safe=
   rest=${PATH:-}:
   while [ -n "$rest" ]; do
@@ -118,8 +147,9 @@ check_home_and_jobs() {
     rest=${rest#*:}
     case $entry in /*) ;; *) continue ;; esac
     physical "$entry" 2>/dev/null || continue
+    case $resolved in *:*) continue ;; esac
     if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then continue; fi
-    safe=${safe:+$safe:}$entry
+    safe=${safe:+$safe:}$resolved
   done
   [ -n "$safe" ] || usage "PATH has no absolute entry outside the jobs directory"
   PATH=$safe
@@ -132,9 +162,23 @@ check_home_and_jobs() {
     unix://?*)
       sock=${DOCKER_HOST#unix://}
       case $sock in */*) sdir=${sock%/*} ;; *) sdir=. ;; esac
-      if physical "${sdir:-/}" 2>/dev/null &&
-        { [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; }; then
+      d=${sdir:-/}
+      until physical "$d" 2>/dev/null; do
+        case $d in
+          */*)
+            d=${d%/*}
+            [ -n "$d" ] || d=/
+            ;;
+          .) usage "cannot resolve the directory of DOCKER_HOST" ;;
+          *) d=. ;;
+        esac
+      done
+      if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then
         usage "DOCKER_HOST must not be a socket inside the jobs directory"
+      fi
+      if [ "$d" = "${sdir:-/}" ]; then
+        DOCKER_HOST=unix://${resolved%/}/${sock##*/}
+        export DOCKER_HOST
       fi
       ;;
     *) usage "DOCKER_HOST must be a unix:// socket" ;;
@@ -205,10 +249,15 @@ parent=${dir%/*}
 [ -n "$parent" ] || parent=/
 [ "$parent" -ef "$root" ] || usage "JOBDIR must be a directory directly inside the jobs directory $root"
 
-# Image: present locally (pulled once if absent) with the expected contract.
+# Image: present locally with the expected contract. Only the published
+# repository is pulled when absent; any other image the caller pulls.
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
   fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
 if ! docker image inspect -- "$image" >/dev/null 2>&1; then
+  case $image in
+    "$PUBLISHED" | "$PUBLISHED":* | "$PUBLISHED"@*) ;;
+    *) usage "image $image is not present locally; only $PUBLISHED is pulled automatically, pull other images yourself" ;;
+  esac
   printf 'office-run: image %s is not present locally, pulling it\n' "$image" >&2
   docker pull -q -- "$image" >&2 || fail 125 "could not pull $image"
 fi
