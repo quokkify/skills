@@ -28,6 +28,8 @@
 # runs this script is loaded before the script can check anything. Hence HOME
 # must be the account's home, and PATH and the docker CLI's environment are
 # cleaned before the first external command (see the shared block below).
+# -ef compares directories by identity; dash, bash, busybox and BSD test all support it.
+# shellcheck disable=SC3013
 set -u
 unset CDPATH
 LC_ALL=C
@@ -273,7 +275,7 @@ tmp=$REPO:$name.build-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
 work=
 jobdir=
 bpid=
-# shellcheck disable=SC2329 # called by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
 cleanup() {
   if [ -n "$bpid" ]; then
     kill "$bpid" 2>/dev/null

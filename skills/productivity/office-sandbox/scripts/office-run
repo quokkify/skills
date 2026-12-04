@@ -32,6 +32,8 @@
 # runs this script is loaded before the script can check anything. Hence HOME
 # must be the account's home, and PATH and the docker CLI's environment are
 # cleaned before the first external command (see the shared block below).
+# -ef compares directories by identity; dash, bash, busybox and BSD test all support it.
+# shellcheck disable=SC3013
 set -u
 unset CDPATH
 
@@ -199,8 +201,9 @@ shift
 case $timeout in
   '' | 0* | *[!0-9]*) usage "--timeout must be a whole number of seconds from 1 to 1800" ;;
 esac
-[ "${#timeout}" -le 4 ] && [ "$timeout" -le 1800 ] ||
+if ! { [ "${#timeout}" -le 4 ] && [ "$timeout" -le 1800 ]; }; then
   usage "--timeout must be a whole number of seconds from 1 to 1800"
+fi
 case $memory in
   *m) mem_n=${memory%m} mem_k=1 ;;
   *g) mem_n=${memory%g} mem_k=1024 ;;
@@ -209,8 +212,9 @@ esac
 case $mem_n in
   '' | 0* | *[!0-9]*) usage "--memory must be <n>m or <n>g from 64m to 2048m" ;;
 esac
-[ "${#mem_n}" -le 4 ] && [ $((mem_n * mem_k)) -ge 64 ] && [ $((mem_n * mem_k)) -le 2048 ] ||
+if ! { [ "${#mem_n}" -le 4 ] && [ $((mem_n * mem_k)) -ge 64 ] && [ $((mem_n * mem_k)) -le 2048 ]; }; then
   usage "--memory must be <n>m or <n>g from 64m to 2048m"
+fi
 case $image in
   '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
 esac
@@ -267,7 +271,7 @@ name=office-run-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
 state=
 cid=
 wid=
-# shellcheck disable=SC2329 # called by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
 cleanup() {
   if [ -n "$wid" ]; then kill "$wid" 2>/dev/null; fi
   if [ -n "$name" ]; then

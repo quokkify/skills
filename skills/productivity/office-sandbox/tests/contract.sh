@@ -7,6 +7,8 @@
 # shell that runs the scripts under test (default sh); set it to the shell
 # that runs this test so both are exercised by the same interpreter. Exit
 # status: 0 when every check passes, 1 otherwise.
+# -ef compares directories by identity; dash, bash, busybox and BSD test all support it.
+# shellcheck disable=SC3013
 set -u
 
 shell=${OFFICE_CONTRACT_SH:-sh}
