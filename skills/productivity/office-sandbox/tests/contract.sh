@@ -246,6 +246,15 @@ for h in ssh://example.invalid tcp://192.0.2.1:2375; do
   rc=$?
   check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
 done
+# A unix socket inside a job directory could be served by the job itself.
+for h in "unix://$job/docker.sock" "unix://$jobs/docker.sock"; do
+  DOCKER_HOST=$h sh "$launcher" "$job" -- true >"$out" 2>"$err"
+  rc=$?
+  check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
+  DOCKER_HOST=$h sh "$extender" "${t}h" apt:file >"$out" 2>"$err"
+  rc=$?
+  check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
+done
 # A fake docker in a job directory first on PATH, and one in the current
 # directory with "." first on PATH: neither runs, the real docker does.
 pathjob=$jobs/pathjob

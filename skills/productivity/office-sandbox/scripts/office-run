@@ -77,7 +77,8 @@ has_ancestor() {
 # PATH keeps only absolute entries that resolve to a directory outside the
 # jobs directory. The docker CLI gets no caller-chosen configuration, plugin
 # or builder directory, context, credentials, hooks, TLS material, build
-# frontend or source policy, and DOCKER_HOST only as a unix:// socket.
+# frontend or source policy, and DOCKER_HOST only as a unix:// socket
+# outside the jobs directory, where a job could pose as the daemon.
 check_home_and_jobs() {
   [ -n "${HOME:-}" ] || usage "HOME is not set"
   physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
@@ -128,7 +129,14 @@ check_home_and_jobs() {
     BUILDKIT_HOST BUILDKIT_SYNTAX EXPERIMENTAL_BUILDKIT_SOURCE_POLICY
   case ${DOCKER_HOST:-} in
     '') unset DOCKER_HOST ;;
-    unix://?*) ;;
+    unix://?*)
+      sock=${DOCKER_HOST#unix://}
+      case $sock in */*) sdir=${sock%/*} ;; *) sdir=. ;; esac
+      if physical "${sdir:-/}" 2>/dev/null &&
+        { [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; }; then
+        usage "DOCKER_HOST must not be a socket inside the jobs directory"
+      fi
+      ;;
     *) usage "DOCKER_HOST must be a unix:// socket" ;;
   esac
 }
