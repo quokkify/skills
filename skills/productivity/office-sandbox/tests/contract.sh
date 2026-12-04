@@ -16,7 +16,6 @@ extender=$here/../scripts/office-extend
 image=${OFFICE_SANDBOX_IMAGE:-ghcr.io/quokkify/office-sandbox:office}
 label=org.quokkify.office-sandbox.contract
 probe_image=office-run-contract-probe:$$
-bad_host=unix:///nonexistent
 failures=0
 nl='
 '
@@ -67,7 +66,12 @@ job=$jobs/job
 outside=$scratch/outside
 out=$scratch/out
 err=$scratch/err
-mkdir "$jobs" "$job" "$outside" || exit 1
+# An unreachable daemon: a socket path whose directory exists outside the
+# jobs directory but holds no socket. The scripts accept it, and docker then
+# fails to connect, so 125 means validation passed and docker was reached.
+nosock=$scratch/nosock
+bad_host=unix://$nosock/docker.sock
+mkdir "$jobs" "$job" "$outside" "$nosock" || exit 1
 
 pass() { printf 'ok   %s\n' "$1"; }
 fail() {
@@ -256,9 +260,13 @@ for h in ssh://example.invalid tcp://192.0.2.1:2375; do
   check "office-extend: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
 done
 # A unix socket inside a job directory could be served by the job itself,
-# also one whose directory does not exist yet: a job could create it.
+# also through a link outside that points into the jobs directory. The
+# socket's directory must exist.
+ln -s "$job" "$outside/tojob"
+ln -s "$jobs" "$outside/tojobs"
 for h in "unix://$job/docker.sock" "unix://$jobs/docker.sock" \
-  "unix://$job/nosuch/d.sock"; do
+  "unix://$outside/tojob/d.sock" "unix://$outside/tojobs/d.sock" \
+  unix:///nonexistent/x.sock unix://; do
   DOCKER_HOST=$h "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
   rc=$?
   check "office-run: DOCKER_HOST=$h is refused with 2" [ "$rc" = 2 ]
@@ -535,24 +543,47 @@ check 'absent base outside the published repository: 2, no pull attempted' nopul
 PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
 rc=$?
 check 'office-run: absent image outside the published repository: 2, no pull attempted' nopull_ok
-# The DOCKER_HOST rule of 8e, with a link inside a job on the way to a socket
-# directory that does not exist yet: docker gets the resolved ancestor plus
-# the missing components, never the in-job spelling a job could re-point.
-ln -s "$outside" "$job/L"
-sockhost=unix://$job/L/nosuch/d.sock
-host_ok() {
-  [ "$rc" = 125 ] && grep -qxF "unix://$outside/nosuch/d.sock" "$scratch/host.log" &&
-    ! grep -qF "$job/" "$scratch/host.log"
+# The DOCKER_HOST rule of 8e, seen from docker through the shim's host.log.
+# host_both NAME CHECK: run both scripts with DOCKER_HOST=$sockhost from the
+# current directory, then CHECK each.
+host_both() {
+  for target in office-run office-extend; do
+    : >"$scratch/host.log"
+    if [ "$target" = office-run ]; then
+      PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
+    else
+      PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
+    fi
+    rc=$?
+    check "$target: $1" "$2"
+  done
 }
-: >"$scratch/host.log"
-PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
-rc=$?
-check 'office-run: DOCKER_HOST through a link in a job reaches docker only resolved' host_ok
-: >"$scratch/host.log"
-PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
-rc=$?
-check 'office-extend: DOCKER_HOST through a link in a job reaches docker only resolved' host_ok
-rm -f -- "$job/L"
+# host_ok: accepted (docker reached, no daemon there) and every value docker
+# received is exactly $want.
+host_ok() { [ "$rc" = 125 ] && [ -s "$scratch/host.log" ] && ! grep -qvxF "$want" "$scratch/host.log"; }
+host_refused_ok() { [ "$rc" = 2 ] && ! grep -qF "$jobs/" "$scratch/host.log"; }
+# An existing outside directory, then "/." until the value is longer than
+# 1024 bytes, then "/../jobs/job": a path too long to resolve that names a
+# job directory once shortened. It is refused, and docker never sees it.
+sockhost=$outside
+while [ "${#sockhost}" -le 1024 ]; do sockhost=$sockhost/.; done
+sockhost=unix://$sockhost/../jobs/job/d.sock
+host_both 'over-long DOCKER_HOST naming a job directory is refused with 2' host_refused_ok
+# A link outside the jobs directory to a directory outside it: accepted, and
+# docker gets the resolved form.
+ln -s "$nosock" "$scratch/socklink"
+sockhost=unix://$scratch/socklink/d.sock
+want=unix://$nosock/d.sock
+host_both 'DOCKER_HOST through an outside link reaches docker resolved' host_ok
+# A relative socket path is resolved against the current directory: accepted
+# outside the jobs directory, refused inside a job.
+back=$(/bin/pwd -P)
+sockhost=unix://d.sock
+cd -- "$nosock" || exit 1
+host_both 'relative DOCKER_HOST outside the jobs directory reaches docker resolved' host_ok
+cd -- "$job" || exit 1
+host_both 'relative DOCKER_HOST from inside a job is refused with 2' host_refused_ok
+cd -- "$back" || exit 1
 # A local base without the contract label is refused before any build.
 rc=build
 if printf 'FROM %s\nLABEL %s=\n' "$image" "$label" |
