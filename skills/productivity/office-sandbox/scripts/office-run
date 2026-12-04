@@ -1,0 +1,333 @@
+#!/bin/sh
+# office-run: run one command over an office job directory inside a disposable,
+# hardened container. This file is the only place the docker run flags live.
+#
+# Usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]
+#   JOBDIR must be a directory directly inside the jobs directory
+#   ${OFFICE_JOBS_DIR:-$HOME/work/office}; it is mounted read-write at /data,
+#   which is also the working directory.
+#   --timeout  seconds, 1..1800, default 300.
+#   --memory   <n>m or <n>g, 64m..2048m, default 768m.
+#   OFFICE_SANDBOX_IMAGE overrides the image; only the published repository
+#   is pulled when the image is absent.
+# Exit codes: the command's own code; 2 bad arguments, JOBDIR, environment, or
+# an absent image outside the published repository; 3 the image's
+# contract label does not match this launcher; 124 timeout; 125 docker is
+# unavailable, could not start the container, or the watchdog failed;
+# 137 killed, likely out of memory.
+#
+# Known limitation: SIGKILL cannot be trapped. If the launcher itself is
+# SIGKILLed, its watchdog still removes the container at the deadline, but the
+# launcher's state directory ${TMPDIR:-/tmp}/office-run.XXXXXX stays behind.
+#
+# Threat model: these scripts defend against (a) argument and environment
+# values that are mangled or injected, and (b) state planted by code that ran
+# inside a container, which can write on the host only inside the jobs
+# directory. They do not defend against a caller that can already run
+# arbitrary host commands; such a caller needs no launcher. Trusted
+# configuration of the person who set up the machine: the location of the
+# jobs directory (OFFICE_JOBS_DIR), an image named by OFFICE_SANDBOX_IMAGE
+# that is already present locally, and PATH entries outside the jobs
+# directory. Loader variables (LD_*, DYLD_*) are out of scope: the shell that
+# runs this script is loaded before the script can check anything. Hence HOME
+# must be the account's home, and PATH and the docker CLI's environment are
+# cleaned before the first external command (see the shared block below).
+# -ef compares directories by identity; dash, bash, busybox and BSD test all support it.
+# shellcheck disable=SC3013
+set -u
+unset CDPATH
+
+CONTRACT=1
+LABEL=org.quokkify.office-sandbox.contract
+PUBLISHED=ghcr.io/quokkify/office-sandbox
+image=${OFFICE_SANDBOX_IMAGE:-$PUBLISHED:office}
+timeout=300
+memory=768m
+
+fail() {
+  printf 'office-run: %s\n' "$2" >&2
+  exit "$1"
+}
+usage() {
+  fail 2 "$1; usage: office-run [--timeout SEC] [--memory SIZE] JOBDIR -- COMMAND [ARG...]"
+}
+# BEGIN shared rules for HOME and the jobs directory. office-run and
+# office-extend carry this block textually identical (the contract test
+# compares them); change both copies together.
+nl='
+'
+# physical DIR: set $resolved to the canonical path of DIR. The external pwd
+# calls getcwd, which normalises letter case and firmlinks; the trailing dot
+# keeps a newline at the end of a name from being stripped. A relative DIR
+# gets a leading ./ so that "-" is never read as cd's "previous directory".
+physical() {
+  case $1 in /*) pdir=$1 ;; *) pdir=./$1 ;; esac
+  resolved=$(cd -P -- "$pdir" && /bin/pwd -P && echo .) || return 1
+  resolved=${resolved%?}
+  resolved=${resolved%?}
+}
+# has_ancestor PATH DIR: true when a proper ancestor of PATH is the same
+# directory as DIR (compared by identity, not by spelling).
+has_ancestor() {
+  a=$1
+  while [ "$a" != / ]; do
+    a=${a%/*}
+    [ -n "$a" ] || a=/
+    if [ "$a" -ef "$2" ]; then return 0; fi
+  done
+  return 1
+}
+# check_home_and_jobs: set $home and $root, both resolved, and clean the
+# environment for the external commands that follow, or refuse through
+# usage. HOME must resolve (fail closed). The docker CLI runs plugins and
+# reads its configuration from $HOME/.docker, so when the account database
+# names an existing directory, HOME must be that directory; with no answer
+# from the database HOME alone is used. The database tools run by absolute
+# path, never through PATH. The jobs directory
+# ${OFFICE_JOBS_DIR:-$HOME/work/office} must exist and must be neither /,
+# nor the home directory, nor a parent of it (so HOME never lies inside it),
+# nor be or lie inside a dot-directory of the home directory or its Library,
+# where host programs find configuration and plugins (a job named
+# cli-plugins in ~/.docker would be a docker plugin directory).
+# PATH keeps only absolute entries that resolve to a directory outside the
+# jobs directory, in their resolved form (a link inside a job could be
+# swapped after the check), and drops a resolved form that contains ":".
+# The docker CLI gets no caller-chosen configuration, plugin or builder
+# directory, context, credentials, hooks, TLS material, build frontend or
+# source policy. DOCKER_HOST is accepted only as a unix:// socket whose
+# directory exists and resolves outside the jobs directory, where a job could
+# otherwise pose as the daemon; docker gets the resolved directory and the
+# socket's name, never the typed spelling.
+check_home_and_jobs() {
+  [ -n "${HOME:-}" ] || usage "HOME is not set"
+  physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
+  home=$resolved
+  acct=
+  for id_tool in /usr/bin/id /bin/id; do
+    if [ -x "$id_tool" ]; then break; fi
+  done
+  for tool in /usr/bin/getent /bin/getent; do
+    if [ -x "$tool" ]; then
+      acct=$("$tool" passwd "$("$id_tool" -u)" 2>/dev/null)
+      acct=${acct#*:*:*:*:*:}
+      acct=${acct%%:*}
+      break
+    fi
+  done
+  if [ -z "$acct" ] && [ -x /usr/bin/dscl ]; then
+    acct=$(/usr/bin/dscl . -read "/Users/$("$id_tool" -un)" NFSHomeDirectory 2>/dev/null)
+    acct=${acct#NFSHomeDirectory:}
+    acct=${acct#"${acct%%[! "$nl"]*}"}
+  fi
+  if [ -n "$acct" ] && physical "$acct" 2>/dev/null && [ ! "$home" -ef "$resolved" ]; then
+    usage "HOME $HOME is not the account's home directory $resolved"
+  fi
+  root_in=${OFFICE_JOBS_DIR:-$home/work/office}
+  [ -d "$root_in" ] || usage "jobs directory $root_in does not exist"
+  physical "$root_in" || usage "cannot resolve jobs directory $root_in"
+  root=$resolved
+  [ ! "$root" -ef / ] || usage "jobs directory must not be /"
+  if [ "$root" -ef "$home" ] || has_ancestor "$home" "$root"; then
+    usage "jobs directory must not be the home directory $home or a parent of it"
+  fi
+  d=$root
+  while [ "$d" != / ]; do
+    p=${d%/*}
+    [ -n "$p" ] || p=/
+    if [ "$p" -ef "$home" ]; then
+      case ${d##*/} in
+        .*) usage "jobs directory must not be or lie inside $d, a dot-directory of the home directory" ;;
+      esac
+      [ ! "$d" -ef "$home/Library" ] || usage "jobs directory must not be or lie inside $d"
+    fi
+    d=$p
+  done
+  safe=
+  rest=${PATH:-}:
+  while [ -n "$rest" ]; do
+    entry=${rest%%:*}
+    rest=${rest#*:}
+    case $entry in /*) ;; *) continue ;; esac
+    physical "$entry" 2>/dev/null || continue
+    case $resolved in *:*) continue ;; esac
+    if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then continue; fi
+    safe=${safe:+$safe:}$resolved
+  done
+  [ -n "$safe" ] || usage "PATH has no absolute entry outside the jobs directory"
+  PATH=$safe
+  export PATH
+  unset DOCKER_CONFIG DOCKER_CONTEXT DOCKER_CLI_HOOKS DOCKER_AUTH_CONFIG \
+    DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY BUILDX_CONFIG BUILDX_BUILDER \
+    BUILDKIT_HOST BUILDKIT_SYNTAX EXPERIMENTAL_BUILDKIT_SOURCE_POLICY
+  case ${DOCKER_HOST:-} in
+    '') unset DOCKER_HOST ;;
+    unix://*)
+      sock=${DOCKER_HOST#unix://}
+      [ -n "$sock" ] || usage "DOCKER_HOST must name a socket"
+      case ${sock##*/} in '' | . | ..) usage "DOCKER_HOST must name a socket file" ;; esac
+      case $sock in */*) sdir=${sock%/*} ;; *) sdir=. ;; esac
+      physical "${sdir:-/}" 2>/dev/null ||
+        usage "the directory holding the docker socket must exist: $DOCKER_HOST"
+      if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then
+        usage "DOCKER_HOST must not be a socket inside the jobs directory"
+      fi
+      DOCKER_HOST=unix://${resolved%/}/${sock##*/}
+      export DOCKER_HOST
+      ;;
+    *) usage "DOCKER_HOST must be a unix:// socket" ;;
+  esac
+}
+# END shared rules for HOME and the jobs directory.
+
+# Arguments.
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --timeout | --memory)
+      [ "$#" -ge 2 ] || usage "missing value for $1"
+      if [ "$1" = --timeout ]; then timeout=$2; else memory=$2; fi
+      shift 2
+      ;;
+    --) usage "missing JOBDIR" ;;
+    -*) usage "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+[ "$#" -ge 1 ] || usage "missing JOBDIR"
+jobdir=$1
+shift
+if [ "$#" -eq 0 ] || [ "$1" != -- ]; then usage "missing -- before COMMAND"; fi
+shift
+[ "$#" -ge 1 ] || usage "missing COMMAND"
+case $timeout in
+  '' | 0* | *[!0-9]*) usage "--timeout must be a whole number of seconds from 1 to 1800" ;;
+esac
+if ! { [ "${#timeout}" -le 4 ] && [ "$timeout" -le 1800 ]; }; then
+  usage "--timeout must be a whole number of seconds from 1 to 1800"
+fi
+case $memory in
+  *m) mem_n=${memory%m} mem_k=1 ;;
+  *g) mem_n=${memory%g} mem_k=1024 ;;
+  *) mem_n='' mem_k=1 ;;
+esac
+case $mem_n in
+  '' | 0* | *[!0-9]*) usage "--memory must be <n>m or <n>g from 64m to 2048m" ;;
+esac
+if ! { [ "${#mem_n}" -le 4 ] && [ $((mem_n * mem_k)) -ge 64 ] && [ $((mem_n * mem_k)) -le 2048 ]; }; then
+  usage "--memory must be <n>m or <n>g from 64m to 2048m"
+fi
+case $image in
+  '' | -*) usage "invalid OFFICE_SANDBOX_IMAGE" ;;
+esac
+
+# HOME, the jobs directory and a clean environment, before any external
+# command.
+check_home_and_jobs
+
+# Job directory: an existing directory, not a link, directly inside the jobs
+# directory after resolution (so no part of its path is writable from inside
+# another job's container), and free of characters that change --mount.
+path=$jobdir
+while :; do
+  case $path in
+    ?*/) path=${path%/} ;;
+    *) break ;;
+  esac
+done
+[ ! -L "$path" ] || usage "JOBDIR must not be a symbolic link"
+[ -d "$path" ] || usage "JOBDIR is not an existing directory"
+physical "$path" || usage "cannot resolve JOBDIR"
+dir=$resolved
+case $dir in
+  *,* | *'"'* | *"$nl"*) usage "JOBDIR must not contain a comma, a double quote or a newline" ;;
+esac
+parent=${dir%/*}
+[ -n "$parent" ] || parent=/
+[ "$parent" -ef "$root" ] || usage "JOBDIR must be a directory directly inside the jobs directory $root"
+
+# Image: present locally with the expected contract. Only the published
+# repository is pulled when absent; any other image must already be present.
+docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
+  fail 125 "docker is unavailable (CLI missing or daemon unreachable)"
+if ! docker image inspect -- "$image" >/dev/null 2>&1; then
+  case $image in
+    "$PUBLISHED" | "$PUBLISHED":* | "$PUBLISHED"@*) ;;
+    *) usage "image $image is not present locally and is not pulled automatically (only $PUBLISHED is); ask whoever configured OFFICE_SANDBOX_IMAGE to provide it" ;;
+  esac
+  printf 'office-run: image %s is not present locally, pulling it\n' "$image" >&2
+  docker pull -q -- "$image" >&2 || fail 125 "could not pull $image"
+fi
+found=$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }}" -- "$image" 2>/dev/null) ||
+  fail 125 "could not inspect $image"
+[ "$found" = "$CONTRACT" ] ||
+  fail 3 "image contract '$found' does not match launcher contract '$CONTRACT': the image and the skill are incompatible, update whichever is older"
+
+# Run. The container has a unique name so the watchdog and the traps can only
+# ever remove this run's container. Traps go in before any state exists;
+# $name stays set until the run has finished, so an interrupted launcher
+# always removes the container.
+uid=$(id -u) || fail 125 "cannot determine the caller's uid"
+gid=$(id -g) || fail 125 "cannot determine the caller's gid"
+name=office-run-$$-$(od -An -N4 -tu4 /dev/urandom | tr -dc 0-9)
+state=
+cid=
+wid=
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
+cleanup() {
+  if [ -n "$wid" ]; then kill "$wid" 2>/dev/null; fi
+  if [ -n "$name" ]; then
+    # A signal between "docker run &" and "cid=$!" leaves cid empty; $! is
+    # then the docker client, because it is the only background job so far.
+    [ -n "$cid" ] || cid=${!:-}
+    docker rm -f "$name" >/dev/null 2>&1
+    if [ -n "$cid" ]; then
+      kill -KILL "$cid" 2>/dev/null
+      wait "$cid" 2>/dev/null
+    fi
+    docker rm -f "$name" >/dev/null 2>&1
+  fi
+  if [ -n "$state" ]; then
+    rm -f -- "$state/timed-out" "$state/watchdog-failed"
+    rmdir -- "$state" 2>/dev/null
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+state=$(mktemp -d "${TMPDIR:-/tmp}/office-run.XXXXXX") || fail 125 "cannot create a temporary directory"
+
+docker run --rm --init --pull never --network none --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --memory "$memory" --memory-swap "$memory" --pids-limit 256 --cpus 1 \
+  --user "$uid:$gid" -e HOME=/tmp \
+  --mount "type=bind,src=$dir,dst=/data" -w /data \
+  --name "$name" -- "$image" "$@" &
+cid=$!
+
+# The watchdog runs outside the container. At the deadline (or if its timer
+# fails) it leaves a marker and keeps removing the container by name until
+# the docker client is gone, so a container created late is still removed.
+(
+  sleep "$timeout" &
+  sid=$!
+  trap 'kill "$sid" 2>/dev/null; exit 0' TERM
+  if wait "$sid"; then : >"$state/timed-out"; else : >"$state/watchdog-failed"; fi
+  while kill -0 "$cid" 2>/dev/null; do
+    docker rm -f "$name" >/dev/null 2>&1
+    sleep 1
+  done
+) &
+wid=$!
+
+wait "$cid"
+rc=$?
+name=
+cid=
+kill "$wid" 2>/dev/null
+wait "$wid" 2>/dev/null
+wid=
+
+[ ! -e "$state/watchdog-failed" ] || fail 125 "the timeout watchdog failed, the run was stopped"
+[ ! -e "$state/timed-out" ] || fail 124 "timed out after ${timeout}s"
+[ "$rc" -ne 137 ] || fail 137 "killed, likely out of memory ($memory)"
+exit "$rc"

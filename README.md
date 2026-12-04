@@ -119,14 +119,15 @@ The same example is available at [`adapters/hermes/config.example.yaml`](adapter
 
 ## Browse the Hub
 
-The repository currently contains **18 portable skills** spanning:
+The repository currently contains **27 portable skills** spanning:
 
 - orchestration and agent recovery;
 - skill lifecycle and promotion;
 - repository safety and quality gates;
 - software development and browser QA;
 - infrastructure operations;
-- game troubleshooting and source reconnaissance.
+- game troubleshooting and source reconnaissance;
+- sandboxed handling of untrusted office documents.
 
 Browse the complete [Skill Catalog](docs/skill-catalog.md) or open the [documentation site](https://quokkify.github.io/skills/).
 
