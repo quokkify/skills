@@ -91,11 +91,11 @@ has_ancestor() {
 # The docker CLI gets no caller-chosen configuration, plugin or builder
 # directory, context, credentials, hooks, TLS material, build frontend or
 # source policy. DOCKER_HOST must be a unix:// socket, where a job could
-# otherwise pose as the daemon: when the socket's directory resolves, it must
-# lie outside the jobs directory and docker gets the resolved form; when it
-# does not exist, its nearest existing ancestor must lie outside the jobs
-# directory (a job could create the rest), and docker reports the socket
-# missing.
+# otherwise pose as the daemon: the socket's directory, or when it does not
+# exist its nearest existing ancestor (a job could create the rest), must
+# resolve outside the jobs directory. Docker gets that resolved directory
+# followed by the components that do not exist yet, so no link a job
+# controls stays in the value; a missing socket is then docker's error.
 check_home_and_jobs() {
   [ -n "${HOME:-}" ] || usage "HOME is not set"
   physical "$HOME" 2>/dev/null || usage "HOME is not an existing directory: $HOME"
@@ -163,23 +163,26 @@ check_home_and_jobs() {
       sock=${DOCKER_HOST#unix://}
       case $sock in */*) sdir=${sock%/*} ;; *) sdir=. ;; esac
       d=${sdir:-/}
+      tail=
       until physical "$d" 2>/dev/null; do
         case $d in
           */*)
+            tail=${d##*/}${tail:+/$tail}
             d=${d%/*}
             [ -n "$d" ] || d=/
             ;;
           .) usage "cannot resolve the directory of DOCKER_HOST" ;;
-          *) d=. ;;
+          *)
+            tail=$d${tail:+/$tail}
+            d=.
+            ;;
         esac
       done
       if [ "$resolved" -ef "$root" ] || has_ancestor "$resolved" "$root"; then
         usage "DOCKER_HOST must not be a socket inside the jobs directory"
       fi
-      if [ "$d" = "${sdir:-/}" ]; then
-        DOCKER_HOST=unix://${resolved%/}/${sock##*/}
-        export DOCKER_HOST
-      fi
+      DOCKER_HOST=unix://${resolved%/}/${tail:+$tail/}${sock##*/}
+      export DOCKER_HOST
       ;;
     *) usage "DOCKER_HOST must be a unix:// socket" ;;
   esac
@@ -256,7 +259,7 @@ docker version --format '{{.Server.Version}}' >/dev/null 2>&1 ||
 if ! docker image inspect -- "$image" >/dev/null 2>&1; then
   case $image in
     "$PUBLISHED" | "$PUBLISHED":* | "$PUBLISHED"@*) ;;
-    *) usage "image $image is not present locally; only $PUBLISHED is pulled automatically, pull other images yourself" ;;
+    *) usage "image $image is not present locally and is not pulled automatically (only $PUBLISHED is); ask whoever configured OFFICE_SANDBOX_IMAGE to provide it" ;;
   esac
   printf 'office-run: image %s is not present locally, pulling it\n' "$image" >&2
   docker pull -q -- "$image" >&2 || fail 125 "could not pull $image"

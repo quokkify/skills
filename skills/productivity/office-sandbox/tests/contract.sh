@@ -517,9 +517,11 @@ check 'office-run missing next to office-extend is refused with 2' [ "$rc" = 2 ]
 # lives outside the jobs directory, so the PATH rule keeps it: a caller who
 # can put a program on PATH outside the jobs directory already runs host
 # commands, which the scripts do not defend against (see their threat model).
+# The shim also logs the DOCKER_HOST value docker receives.
 mkdir "$scratch/shim" || exit 1
-# shellcheck disable=SC2016 # "$*" and "$@" are expanded by the shim
-printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nexec "%s" "$@"\n' "$scratch/docker.log" "$real_docker" >"$scratch/shim/docker"
+# shellcheck disable=SC2016 # "$*", "$@" and $DOCKER_HOST are expanded by the shim
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\nprintf "%%s\\n" "${DOCKER_HOST-}" >>"%s"\nexec "%s" "$@"\n' \
+  "$scratch/docker.log" "$scratch/host.log" "$real_docker" >"$scratch/shim/docker"
 chmod 755 "$scratch/shim/docker"
 PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
 rc=$?
@@ -533,6 +535,24 @@ check 'absent base outside the published repository: 2, no pull attempted' nopul
 PATH=$scratch/shim:$PATH OFFICE_SANDBOX_IMAGE=registry.example/x:1 "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
 rc=$?
 check 'office-run: absent image outside the published repository: 2, no pull attempted' nopull_ok
+# The DOCKER_HOST rule of 8e, with a link inside a job on the way to a socket
+# directory that does not exist yet: docker gets the resolved ancestor plus
+# the missing components, never the in-job spelling a job could re-point.
+ln -s "$outside" "$job/L"
+sockhost=unix://$job/L/nosuch/d.sock
+host_ok() {
+  [ "$rc" = 125 ] && grep -qxF "unix://$outside/nosuch/d.sock" "$scratch/host.log" &&
+    ! grep -qF "$job/" "$scratch/host.log"
+}
+: >"$scratch/host.log"
+PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$launcher" "$job" -- true >"$out" 2>"$err"
+rc=$?
+check 'office-run: DOCKER_HOST through a link in a job reaches docker only resolved' host_ok
+: >"$scratch/host.log"
+PATH=$scratch/shim:$PATH DOCKER_HOST=$sockhost "$shell" "$extender" "${t}3" apt:file >"$out" 2>"$err"
+rc=$?
+check 'office-extend: DOCKER_HOST through a link in a job reaches docker only resolved' host_ok
+rm -f -- "$job/L"
 # A local base without the contract label is refused before any build.
 rc=build
 if printf 'FROM %s\nLABEL %s=\n' "$image" "$label" |
