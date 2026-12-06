@@ -149,7 +149,7 @@ After the task succeeded with an extended image:
      gh pr create --repo quokkify/office-sandbox --head agent/<package> ...
    )
    ```
-   When there is no token and you are not in an interactive session with the user, do not open a pull request; give the user the ready diff as text instead. When `gh` answers 401 with the token, it has expired or been revoked: report that and give the diff as text; never retry with another login.
+   When there is no token, do not open a pull request with any other GitHub login, even in an interactive session: report that the proposal was skipped and give the user the ready diff as text. When `gh` or `git push` fails authentication with the token, it has expired or been revoked: report that and give the diff as text; never retry with another login.
 
 ## What This Does and Does Not Protect Against
 
