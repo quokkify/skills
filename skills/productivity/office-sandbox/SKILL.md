@@ -134,7 +134,7 @@ After the task succeeded with an extended image:
 2. Otherwise open a pull request from branch `agent/<package>` that adds the package to the image (`Dockerfile` for apt, `requirements.txt` for pip) and adds a check in `office-selftest` that fails without it.
 3. The public repository must learn only the capability. The pull request text never contains file names, people's names, document contents, or chat or server names. The same holds for commit messages, branch names and test data; the check uses only synthetic content generated inside the check itself.
 4. Never merge it, never enable auto-merge.
-5. Take the token from `OFFICE_SANDBOX_GH_TOKEN`. When that variable is not set, take it from the line `OFFICE_SANDBOX_GH_TOKEN=<token>` of the file `${OFFICE_SANDBOX_GH_TOKEN_FILE:-$HOME/.secrets/office-sandbox-gh.env}`, which a machine can refresh on a timer for a short-lived token. Read only that line, inside the subshell below; never `source` the file and never print the token. When there is a token, every command of this step uses it and no other GitHub login on the machine: export `GH_TOKEN` for this step only (a subshell), clone with `gh repo clone`, and push through `gh` as git's only credential helper (`gh auth git-credential` answers git with the token in `GH_TOKEN` ahead of any stored login). Commits use `OFFICE_SANDBOX_GIT_NAME` and `OFFICE_SANDBOX_GIT_EMAIL` from the environment or the same file, or a neutral `office-sandbox agent` identity, set in the clone only; never commit with the machine's own git identity, which may carry a person's name and address into the public repository:
+5. Take the token from `OFFICE_SANDBOX_GH_TOKEN`. When that variable is not set, take it from the line `OFFICE_SANDBOX_GH_TOKEN=<token>` of the file `${OFFICE_SANDBOX_GH_TOKEN_FILE:-$HOME/.secrets/office-sandbox-gh.env}`, which a machine can refresh on a timer for a short-lived token. Read only that line, inside the subshell below; never `source` the file and never print the token. When there is a token, every command of this step uses it and no other GitHub login on the machine: export `GH_TOKEN` for this step only (a subshell), clone with `gh repo clone`, and push through `gh` as git's only credential helper (`gh auth git-credential` answers git with the token in `GH_TOKEN` ahead of any stored login). Commits use `OFFICE_SANDBOX_GIT_NAME` and `OFFICE_SANDBOX_GIT_EMAIL` from the environment or the same file, or a neutral `office-sandbox agent` identity, exported as git's author and committer variables, which override every git configuration; never commit with the machine's own git identity, which may carry a person's name and address into the public repository. Edit, commit and push inside the one subshell below, so the token and the identity apply to every command; the check before the push stops it when any commit on the branch has another author or committer:
    ```sh
    (
      set -e
@@ -146,10 +146,12 @@ After the task succeeded with an extended image:
      export GH_TOKEN="$OFFICE_SANDBOX_GH_TOKEN"
      gh repo clone quokkify/office-sandbox office-sandbox-proposal
      cd office-sandbox-proposal
-     git config user.name "${OFFICE_SANDBOX_GIT_NAME:-office-sandbox agent}"
-     git config user.email "${OFFICE_SANDBOX_GIT_EMAIL:-office-sandbox-agent@users.noreply.github.com}"
+     n="${OFFICE_SANDBOX_GIT_NAME:-office-sandbox agent}"
+     e="${OFFICE_SANDBOX_GIT_EMAIL:-office-sandbox-agent@example.invalid}"
+     export GIT_AUTHOR_NAME="$n" GIT_AUTHOR_EMAIL="$e" GIT_COMMITTER_NAME="$n" GIT_COMMITTER_EMAIL="$e"
      git switch -c agent/<package>
-     # edit, git add, git commit
+     # edit, git add, git commit: here, in this subshell
+     test -z "$(git log --format='%an <%ae>%n%cn <%ce>' origin/main..HEAD | grep -vxF "$n <$e>")"
      git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin agent/<package>
      gh pr create --repo quokkify/office-sandbox --head agent/<package> ...
    )
