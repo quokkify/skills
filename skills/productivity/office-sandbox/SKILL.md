@@ -134,10 +134,12 @@ After the task succeeded with an extended image:
 2. Otherwise open a pull request from branch `agent/<package>` that adds the package to the image (`Dockerfile` for apt, `requirements.txt` for pip) and adds a check in `office-selftest` that fails without it.
 3. The public repository must learn only the capability. The pull request text never contains file names, people's names, document contents, or chat or server names. The same holds for commit messages, branch names and test data; the check uses only synthetic content generated inside the check itself.
 4. Never merge it, never enable auto-merge.
-5. When `OFFICE_SANDBOX_GH_TOKEN` is set, every command of this step uses that token and no other GitHub login on the machine: export `GH_TOKEN` for this step only (a subshell), clone with `gh repo clone`, and push through `gh` as git's only credential helper (`gh auth git-credential` answers git with the token in `GH_TOKEN` ahead of any stored login):
+5. Take the token from `OFFICE_SANDBOX_GH_TOKEN`. When that variable is not set, take it from the line `OFFICE_SANDBOX_GH_TOKEN=<token>` of the file `${OFFICE_SANDBOX_GH_TOKEN_FILE:-$HOME/.secrets/office-sandbox-gh.env}`, which a machine can refresh on a timer for a short-lived token. Read only that line, inside the subshell below; never `source` the file and never print the token. When there is a token, every command of this step uses it and no other GitHub login on the machine: export `GH_TOKEN` for this step only (a subshell), clone with `gh repo clone`, and push through `gh` as git's only credential helper (`gh auth git-credential` answers git with the token in `GH_TOKEN` ahead of any stored login):
    ```sh
    (
      set -e
+     : "${OFFICE_SANDBOX_GH_TOKEN:=$(sed -n 's/^OFFICE_SANDBOX_GH_TOKEN=//p' "${OFFICE_SANDBOX_GH_TOKEN_FILE:-$HOME/.secrets/office-sandbox-gh.env}" 2>/dev/null)}"
+     test -n "$OFFICE_SANDBOX_GH_TOKEN"
      export GH_TOKEN="$OFFICE_SANDBOX_GH_TOKEN"
      gh repo clone quokkify/office-sandbox office-sandbox-proposal
      cd office-sandbox-proposal
@@ -147,7 +149,7 @@ After the task succeeded with an extended image:
      gh pr create --repo quokkify/office-sandbox --head agent/<package> ...
    )
    ```
-   When it is not set and you are not in an interactive session with the user, do not open a pull request; give the user the ready diff as text instead.
+   When there is no token and you are not in an interactive session with the user, do not open a pull request; give the user the ready diff as text instead. When `gh` answers 401 with the token, it has expired or been revoked: report that and give the diff as text; never retry with another login.
 
 ## What This Does and Does Not Protect Against
 
