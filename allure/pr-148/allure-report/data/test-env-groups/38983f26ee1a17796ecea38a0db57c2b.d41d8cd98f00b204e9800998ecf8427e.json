@@ -1,1 +1,1 @@
-{"id":"38983f26ee1a17796ecea38a0db57c2b.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_mr_description.LogTests#test_slug_stays_inside_state_dir","name":"test_slug_stays_inside_state_dir","status":"passed","testResultsByEnv":{"default":"d36461ff0ad98bdb78332e96cc8248fa"}}
+{"id":"38983f26ee1a17796ecea38a0db57c2b.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_mr_description.LogTests#test_slug_stays_inside_state_dir","name":"test_slug_stays_inside_state_dir","status":"passed","testResultsByEnv":{"default":"f735f4cf15f294fecdba475ac540d08b"}}
