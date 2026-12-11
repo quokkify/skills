@@ -67,7 +67,7 @@ for raw_path in untracked.split(b"\0"):
     added.extend((relative, line) for line in content.decode("utf-8", "replace").splitlines())
 
 todo = re.compile(r"^\s*(?://|#|/\*|\*)\s*(?:TODO|FIXME)\b", re.IGNORECASE)
-skip = re.compile(r"\b(?:test|it)\s*\.\s*(?:skip|only)\b")
+skip = re.compile(r"(?<![\w.$-])(?:test|it)\s*\.\s*(?:skip|only)\b")
 python_stub = re.compile(r"^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^\n]*\)\s*(?:->[^:]+)?\s*:\s*(?:pass|\.\.\.)\s*(?:#.*)?$")
 brace_stub = re.compile(r"^\s*(?:(?:public|private|protected|internal|static|async|final|virtual|override|export|default|function|fun|fn)\s+)*(?:[A-Za-z_$][\w$<>\[\],?]*\s+)?[A-Za-z_$][\w$]*\s*\([^\n{}]*\)\s*(?:=>\s*)?\{\s*\}\s*;?$")
 arrow_stub = re.compile(r"^\s*(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?\([^\n{}]*\)\s*=>\s*\{\s*\}\s*;?$")
