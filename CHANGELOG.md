@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.18.0](https://github.com/quokkify/skills/compare/v0.17.0...v0.18.0) (2026-12-11)
+
+<!-- project-toolkit:release-notes v2 -->
+**At a glance:** 7 new · 4 fixed · 16 internal
+
+### ✨ New
+
+- **mr-glab-review:** open review comments with status and one action — Review comments drafted by `mr-glab-review` now start with the merge status and the gist, put the one requested action on the second line (`👉`), keep visible text within 60 words, and use one-click suggestion blocks for fixes inside the diff hunk. ([#184](https://github.com/quokkify/skills/pull/184))
+- **mr-glab-review:** verify each finding with a subagent before the summary — A reviewer profile can set `brainstorm: auto`: before the summary, every non-mechanical finding is checked by its own subagent for a reusable fix pattern and for whether it is stronger or weaker than drafted, so comments arrive verified instead of one Brainstorm at a time. ([#185](https://github.com/quokkify/skills/pull/185))
+- **office-sandbox:** open improvement PRs with a short-lived agent token — The improvement step now also takes its token from a file (`OFFICE_SANDBOX_GH_TOKEN_FILE`, default `~/.secrets/office-sandbox-gh.env`), so a machine can keep a one-hour GitHub App token fresh on a timer. Without a token it never falls back to another login: it reports the proposal as skipped and gives the diff. ([#190](https://github.com/quokkify/skills/pull/190))
+- **office-sandbox:** process untrusted office documents in an isolated container — New skill `office-sandbox`: agents process docx, xlsx, pptx and PDF files that came from outside inside a disposable container with no network, through the launcher `office-run`. When the image lacks a package, `office-extend` builds a local derived image from named Debian or PyPI packages. ([#188](https://github.com/quokkify/skills/pull/188))
+- **skills:** add a skill that writes short GitLab MR descriptions — New `mr-description` skill: drafts or rewrites a GitLab merge request description a reviewer can read in a minute. Each draft passes a rubric and a cold reader first; it logs how you edit its drafts, and `retro` turns your most frequent edit into one new style rule. ([#183](https://github.com/quokkify/skills/pull/183))
+- **skills:** add mr-glab-review ([#167](https://github.com/quokkify/skills/pull/167))
+- **skills:** add variant-shootout — New `variant-shootout` skill settles "is this change faster or less flaky than what we have?" with numbers. It runs variants against the baseline in interleaved repeated runs (locally or in CI, across environments), then writes an evidence block for a pull request that never presents unsupported findings as proof. ([#175](https://github.com/quokkify/skills/pull/175))
+
+### 🐛 Fixed
+
+- **bootstrap:** keep repository git hooks running and pin the skills CLI — Installing the shared git hooks no longer silences a repository's own `.git/hooks`: the shared `pre-commit` and `pre-push` now run them after their own checks. `--install-skills` installs the validated local checkout with a pinned `skills` CLI instead of the remote default branch. ([#177](https://github.com/quokkify/skills/pull/177))
+- **mr-description:** fail the rubric when a rewrite drops a kept line — Rewriting a merge request description could silently drop a tracker link or closing keyword listed in `keep_lines`. With `--original`, the rubric now fails with `kept_line_dropped` and names the missing line. ([#186](https://github.com/quokkify/skills/pull/186))
+- **office-sandbox:** keep the machine's git identity out of proposals — Improvement pull requests from `office-sandbox` used to carry the machine's own git identity, often a person's name and e-mail, into the public repository. Commits now use `OFFICE_SANDBOX_GIT_NAME`/`OFFICE_SANDBOX_GIT_EMAIL` (environment or token file) or a neutral identity. ([#191](https://github.com/quokkify/skills/pull/191))
+- **skills:** guard against injected text and keep code out of the queue — Skills that read release notes, comments, MR descriptions, CI logs or page text now treat that text as data: no quoted commands, only cited edits, and a stop on requests outside the task. The skill-promotion queue now refuses `scripts/`, `adapters/` and `.github/` changes. ([#178](https://github.com/quokkify/skills/pull/178))
+
+<details><summary>Internal changes (16 PRs)</summary>
+
+**Dependencies**
+
+- actions/setup-node 8207627 → 8fccf15 ([#118](https://github.com/quokkify/skills/pull/118))
+- actions/setup-python 5fda3b9 → 6d4fd22 ([#148](https://github.com/quokkify/skills/pull/148))
+- markdown-it-py → v4.3.0 ([#169](https://github.com/quokkify/skills/pull/169))
+- mdit-py-plugins → v0.7.0 ([#171](https://github.com/quokkify/skills/pull/171))
+- playwright 1.65.0 → 1.65.2 ([#170](https://github.com/quokkify/skills/pull/170), [#176](https://github.com/quokkify/skills/pull/176), [#189](https://github.com/quokkify/skills/pull/189))
+- pyyaml → v6.0.4 ([#182](https://github.com/quokkify/skills/pull/182))
+
+**Maintenance**
+
+- **renovate:** adopt the supply-chain hardening and stack grouping presets ([#180](https://github.com/quokkify/skills/pull/180))
+- **repository-quality-gates:** add diff-scoped CI gate guidance ([#172](https://github.com/quokkify/skills/pull/172))
+- **template:** update shared project template ([#174](https://github.com/quokkify/skills/pull/174), [#181](https://github.com/quokkify/skills/pull/181), [#187](https://github.com/quokkify/skills/pull/187), [#195](https://github.com/quokkify/skills/pull/195))
+- **workflows:** run pull request checks for dev as well as main ([#196](https://github.com/quokkify/skills/pull/196))
+- compare discussion-card playwright pin with feature-demo — Not user-facing. ([#173](https://github.com/quokkify/skills/pull/173))
+
+</details>
+
 ## [0.17.0](https://github.com/quokkify/skills/compare/v0.16.0...v0.17.0) (2026-11-10)
 
 <!-- project-toolkit:release-notes v2 -->
