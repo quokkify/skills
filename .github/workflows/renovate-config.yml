@@ -2,12 +2,12 @@ name: Renovate Config
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
     paths:
       - .github/renovate.json
       - .github/workflows/renovate-config.yml
   pull_request:
-    branches: [main]
+    branches: [dev, main]
     paths:
       - .github/renovate.json
       - .github/workflows/renovate-config.yml
