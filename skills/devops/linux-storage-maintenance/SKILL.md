@@ -85,6 +85,10 @@ Docker's `image prune --filter until=168h` filters primarily by image creation t
 
 Run this daily with a seven-day retention window. A daily timer gives bounded detection delay without frequent churn. Log a compact summary: protected, newly unused, tracked, deleted, and failed counts.
 
+**On-demand images.** Container references do not protect images that run only per job with `docker run --rm` (CI runners, agent sandboxes, batch tools). Their containers disappear after every run, so between runs the image looks unused. Protect such images explicitly: read the image names from the consuming tool's configuration, accept a keep list, match an image label, or record recent starts from `docker events --filter event=start`.
+
+**One deletion owner.** If another job also deletes images, such as an emergency cleanup triggered by a disk-usage threshold, it must not fall back to `docker image prune -a`. That bypasses every protection above, and at a sustained threshold it runs again on every tick. Let the emergency path prune dangling images only and call the retention tool with a shorter window and the same keep list. A test should assert that the keep lists in the timer and the emergency job match. The cost is slower relief: tagged images are freed only after the shorter window has been observed.
+
 Reusable files:
 
 - `templates/docker-image-retention-cleanup.sh` — stateful Docker image retention script.
@@ -111,6 +115,8 @@ Expand only after observing logs and real disk growth. Good second-stage candida
 ## Common Pitfalls
 
 - Treating image creation age as last-used age.
+- Protecting only images referenced by containers on a host that runs images on demand with `--rm`.
+- Letting a threshold-triggered emergency job call `docker image prune -a` next to a stateful retention policy.
 - Looking only at running containers and deleting images needed by stopped containers.
 - Using `docker image rm -f` to overcome tagging conflicts without reassessing risk.
 - Running a blanket Docker volume prune on a stateful VPS.
