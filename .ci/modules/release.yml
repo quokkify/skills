@@ -1,15 +1,1 @@
 schema_version: 1
-flow: branch
-bump_minor_pre_major: false
-release_types:
-  - "feat"
-  - "fix"
-  - "deps"
-  - "perf"
-  - "refactor"
-  - "revert"
-  - "chore"
-version_files: []
-publish_workflow: null
-publish_permissions:
-  contents: "read"
