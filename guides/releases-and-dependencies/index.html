@@ -1022,30 +1022,32 @@
 
 
 <h1 id="releases-and-dependency-updates">Releases and dependency updates<a class="headerlink" href="#releases-and-dependency-updates" title="Permanent link">&para;</a></h1>
-<p>This repository uses Release Please for versioning and changelog generation, and Renovate for pinned GitHub Actions updates. The workflows rendered by the <code>quokkify/ci-kit</code> Copier template are the exception: the toolkit owns the versions inside them and delivers them through <code>copier update</code>.</p>
+<p>This repository releases through the branch flow of the <code>quokkify/ci-kit</code> toolkit and uses Renovate for pinned GitHub Actions updates. The workflows rendered by the toolkit's Copier template are the exception to Renovate's ownership: the toolkit owns the versions inside them and delivers them through <code>copier update</code>.</p>
 <h2 id="release-flow">Release flow<a class="headerlink" href="#release-flow" title="Permanent link">&para;</a></h2>
+<p><code>dev</code> is the default branch and <code>main</code> always holds the last release.</p>
 <ol>
-<li>Open pull requests with a Conventional Commit title. The scope is optional:</li>
+<li>Open pull requests against <code>dev</code> with a Conventional Commit title. The scope is optional:</li>
 </ol>
 <div class="highlight"><pre><span></span><code>type(optional-scope): short summary
 </code></pre></div>
 <ol>
-<li>Merge the pull request into <code>main</code>. The squash commit title must remain conventional.</li>
-<li>Release Please updates or opens a release pull request containing the next version and <code>CHANGELOG.md</code> entries.</li>
-<li>Merge the release pull request after its checks pass.</li>
-<li>Release Please creates the organization-standard <code>vX.Y.Z</code> Git tag and GitHub release.</li>
+<li>Squash-merge the pull request into <code>dev</code>. The squash commit title must remain conventional.</li>
+<li>To cut a release, run the <code>Release</code> workflow on <code>dev</code>; it supports a dry run. It creates <code>release/X.Y.Z</code> with a <code>chore(release): X.Y.Z</code> commit that writes <code>CHANGELOG.md</code>, and opens the <code>Release X.Y.Z</code> pull request into <code>main</code>.</li>
+<li>Review the release pull request and merge it into <code>main</code> with a merge commit, not a squash.</li>
+<li>The merge tags <code>vX.Y.Z</code>, creates the GitHub Release and opens a <code>back-merge/vX.Y.Z</code> pull request into <code>dev</code>, which merges by itself.</li>
 </ol>
-<p>The manifest records the latest released version. The <code>bootstrap-sha</code> marks the <code>0.7.1</code> release commit as the migration boundary from historical <code>skills-vX.Y.Z</code> tags to the organization-standard <code>vX.Y.Z</code> format, without retagging past releases. The <code>simple</code> release type is used because this repository has no package manifest.</p>
-<p>Release impact follows Conventional Commits:</p>
+<p>The details of each step and the recovery procedures are in the "Releasing" chapter of the <a href="../../ci-kit/">toolkit reference</a>; they are not repeated here.</p>
+<p>A <code>Release</code> run finds something to release when there is at least one commit of type <code>feat</code>, <code>fix</code>, <code>deps</code>, <code>perf</code>, <code>refactor</code>, <code>revert</code>, or <code>chore</code> since the last tag, or a breaking change. The version follows Conventional Commits, with <code>bump_minor_pre_major</code> set to <code>false</code>:</p>
 <ul>
-<li><code>fix(scope): ...</code> and <code>perf(scope): ...</code> produce a patch release;</li>
+<li>a breaking change (<code>!</code> after the type, or a <code>BREAKING CHANGE:</code> footer) produces a major release, including below <code>1.0.0</code>;</li>
 <li><code>feat(scope): ...</code> produces a minor release;</li>
-<li>a breaking change marked with <code>!</code> produces a major release;</li>
-<li><code>docs</code>, <code>ci</code>, <code>build</code>, <code>refactor</code>, <code>test</code>, and <code>chore</code> do not create a release by themselves.</li>
+<li>every other releasable type produces a patch release;</li>
+<li><code>docs</code>, <code>ci</code>, <code>build</code>, <code>test</code>, and <code>style</code> do not create a release by themselves.</li>
 </ul>
-<p>The <code>PR Title</code> workflow enforces the title format before merge. When squash merging, verify the final commit title in GitHub because Release Please reads merged commit history rather than the pull request body.</p>
+<p>The <code>PR Title</code> workflow enforces the title format before merge; it skips release and back-merge pull requests opened from this repository. When squash merging, verify the final commit title in GitHub: the release reads the squash commit's title for the version bump, and the pull request's title and body for the notes.</p>
+<p><code>scripts/sync-shared-skills.sh</code> installs from <code>main</code>, so a merged change reaches installed copies with the next release.</p>
 <h2 id="renovate-flow">Renovate flow<a class="headerlink" href="#renovate-flow" title="Permanent link">&para;</a></h2>
-<p><code>.github/renovate.json</code> was generated from the Copier answers and is owned by this repository from then on; the template does not rewrite it. It extends the shared public base and GitHub Actions presets, which is how toolkit-owned Renovate policy reaches this repository. Renovate keeps immutable action SHAs current while preserving readable version comments.</p>
+<p><code>.github/renovate.json</code> was generated from the Copier answers and is owned by this repository from then on; the template does not rewrite it. It extends the shared public base and GitHub Actions presets, which is how toolkit-owned Renovate policy reaches this repository. Renovate opens its pull requests against <code>dev</code> and keeps immutable action SHAs current while preserving readable version comments.</p>
 <p>Renovate is disabled for the workflow paths the template owns, including <code>.github/workflows/release.yml</code>. Without that exclusion the same pin has two owners: Renovate moves it, the next <code>copier update</code> lands on the moved pin, and the update conflicts in a file this repository never edited. Versions inside those files change only when the template is updated.</p>
 <p>The <code>Renovate Config</code> workflow runs:</p>
 <ul>
@@ -1063,9 +1065,9 @@
 <p>The template-owned check in <code>.github/workflows/validate.yml</code> enforces this across every workflow, and <code>tests/test_release_configuration.py</code> asserts it for the release caller. A tag is mutable and a digest is not, so the digest form remains available for a deliberate, hand-maintained pin. It is not the default here: <a href="../../adr/0002-reference-project-toolkit-by-release-tag/">ADR-0002</a> records why this repository references the toolkit by tag and what that trades away.</p>
 <h2 id="configuration-files">Configuration files<a class="headerlink" href="#configuration-files" title="Permanent link">&para;</a></h2>
 <ul>
-<li><code>.github/release-please/config.json</code> — release type, migration boundary, and tag convention;</li>
-<li><code>.github/release-please/manifest.json</code> — last released version tracked by Release Please;</li>
-<li><code>.github/workflows/release.yml</code> — template-owned caller for the toolkit's reusable release workflow;</li>
+<li><code>.copier-answers.release.yml</code> — release flow, bump policy, and releasable commit types, answered once and rendered by the template;</li>
+<li><code>.ci/modules/release.yml</code> — the same release settings in the form the toolkit's tooling reads;</li>
+<li><code>.github/workflows/release.yml</code> — template-owned caller for the toolkit's reusable release workflows;</li>
 <li><code>.github/workflows/pr-title.yml</code> — Conventional Commit title validation;</li>
 <li><code>.github/renovate.json</code> — project-owned Renovate configuration extending the shared presets;</li>
 <li><code>.github/workflows/renovate-config.yml</code> — strict Renovate configuration validation.</li>
