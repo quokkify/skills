@@ -1,34 +1,38 @@
 # Releases and dependency updates
 
-This repository uses Release Please for versioning and changelog generation, and Renovate for pinned GitHub Actions updates. The workflows rendered by the `quokkify/ci-kit` Copier template are the exception: the toolkit owns the versions inside them and delivers them through `copier update`.
+This repository releases through the branch flow of the `quokkify/ci-kit` toolkit and uses Renovate for pinned GitHub Actions updates. The workflows rendered by the toolkit's Copier template are the exception to Renovate's ownership: the toolkit owns the versions inside them and delivers them through `copier update`.
 
 ## Release flow
 
-1. Open pull requests with a Conventional Commit title. The scope is optional:
+`dev` is the default branch and `main` always holds the last release.
+
+1. Open pull requests against `dev` with a Conventional Commit title. The scope is optional:
 
    ```text
    type(optional-scope): short summary
    ```
 
-2. Merge the pull request into `main`. The squash commit title must remain conventional.
-3. Release Please updates or opens a release pull request containing the next version and `CHANGELOG.md` entries.
-4. Merge the release pull request after its checks pass.
-5. Release Please creates the organization-standard `vX.Y.Z` Git tag and GitHub release.
+2. Squash-merge the pull request into `dev`. The squash commit title must remain conventional.
+3. To cut a release, run the `Release` workflow on `dev`; it supports a dry run. It creates `release/X.Y.Z` with a `chore(release): X.Y.Z` commit that writes `CHANGELOG.md`, and opens the `Release X.Y.Z` pull request into `main`.
+4. Review the release pull request and merge it into `main` with a merge commit, not a squash.
+5. The merge tags `vX.Y.Z`, creates the GitHub Release and opens a `back-merge/vX.Y.Z` pull request into `dev`, which merges by itself.
 
-The manifest records the latest released version. The `bootstrap-sha` marks the `0.7.1` release commit as the migration boundary from historical `skills-vX.Y.Z` tags to the organization-standard `vX.Y.Z` format, without retagging past releases. The `simple` release type is used because this repository has no package manifest.
+The details of each step and the recovery procedures are in the "Releasing" chapter of the [toolkit reference](../ci-kit.md); they are not repeated here.
 
-Release impact follows Conventional Commits:
+A release is cut when there is at least one commit of type `feat`, `fix`, `deps`, `perf`, `refactor`, `revert`, or `chore` since the last tag, or a breaking change. The version follows Conventional Commits, with `bump_minor_pre_major` set to `false`:
 
-- `fix(scope): ...` and `perf(scope): ...` produce a patch release;
+- a breaking change (`!` after the type, or a `BREAKING CHANGE:` footer) produces a major release, including below `1.0.0`;
 - `feat(scope): ...` produces a minor release;
-- a breaking change marked with `!` produces a major release;
-- `docs`, `ci`, `build`, `refactor`, `test`, and `chore` do not create a release by themselves.
+- every other releasable type produces a patch release;
+- `docs`, `ci`, `build`, and `test` do not create a release by themselves.
 
-The `PR Title` workflow enforces the title format before merge. When squash merging, verify the final commit title in GitHub because Release Please reads merged commit history rather than the pull request body.
+The `PR Title` workflow enforces the title format before merge; it skips release and back-merge pull requests opened from this repository. When squash merging, verify the final commit title in GitHub because the release reads merged commit history rather than the pull request body.
+
+`scripts/sync-shared-skills.sh` installs from `main`, so a merged change reaches installed copies with the next release.
 
 ## Renovate flow
 
-`.github/renovate.json` was generated from the Copier answers and is owned by this repository from then on; the template does not rewrite it. It extends the shared public base and GitHub Actions presets, which is how toolkit-owned Renovate policy reaches this repository. Renovate keeps immutable action SHAs current while preserving readable version comments.
+`.github/renovate.json` was generated from the Copier answers and is owned by this repository from then on; the template does not rewrite it. It extends the shared public base and GitHub Actions presets, which is how toolkit-owned Renovate policy reaches this repository. Renovate opens its pull requests against `dev` and keeps immutable action SHAs current while preserving readable version comments.
 
 Renovate is disabled for the workflow paths the template owns, including `.github/workflows/release.yml`. Without that exclusion the same pin has two owners: Renovate moves it, the next `copier update` lands on the moved pin, and the update conflicts in a file this repository never edited. Versions inside those files change only when the template is updated.
 
@@ -51,9 +55,9 @@ The template-owned check in `.github/workflows/validate.yml` enforces this acros
 
 ## Configuration files
 
-- `.github/release-please/config.json` — release type, migration boundary, and tag convention;
-- `.github/release-please/manifest.json` — last released version tracked by Release Please;
-- `.github/workflows/release.yml` — template-owned caller for the toolkit's reusable release workflow;
+- `.copier-answers.release.yml` — release flow, bump policy, and releasable commit types, answered once and rendered by the template;
+- `.ci/modules/release.yml` — the same release settings in the form the toolkit's tooling reads;
+- `.github/workflows/release.yml` — template-owned caller for the toolkit's reusable release workflows;
 - `.github/workflows/pr-title.yml` — Conventional Commit title validation;
 - `.github/renovate.json` — project-owned Renovate configuration extending the shared presets;
 - `.github/workflows/renovate-config.yml` — strict Renovate configuration validation.

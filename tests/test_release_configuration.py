@@ -1,29 +1,31 @@
 from __future__ import annotations
 
-import json
 import re
 import unittest
 from pathlib import Path
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = REPOSITORY_ROOT / ".github" / "release-please" / "config.json"
-MANIFEST_PATH = REPOSITORY_ROOT / ".github" / "release-please" / "manifest.json"
+RELEASE_PLEASE_DIRECTORY = REPOSITORY_ROOT / ".github" / "release-please"
+MODULE_PATH = REPOSITORY_ROOT / ".ci" / "modules" / "release.yml"
 WORKFLOW_PATH = REPOSITORY_ROOT / ".github" / "workflows" / "release.yml"
 ANSWERS_PATH = REPOSITORY_ROOT / ".copier-answers.release.yml"
 
-TOOLKIT_RELEASE_WORKFLOW = "quokkify/ci-kit/.github/workflows/release-please.yml"
-TOOLKIT_USES_MARKER = f"uses: {TOOLKIT_RELEASE_WORKFLOW}@"
+RELEASE_TYPES = ["feat", "fix", "deps", "perf", "refactor", "revert", "chore"]
+TOOLKIT_WORKFLOWS_PREFIX = "quokkify/ci-kit/.github/workflows/"
+TOOLKIT_USES_MARKER = f"uses: {TOOLKIT_WORKFLOWS_PREFIX}"
+TOOLKIT_REFERENCE = re.compile(rf"uses: {re.escape(TOOLKIT_WORKFLOWS_PREFIX)}(?P<name>release-[a-z-]+\.yml)@")
 
 
-def toolkit_references(workflow: str) -> list[tuple[str, str]]:
-    """Return every toolkit release-workflow reference with its trailing comment."""
+def toolkit_references(workflow: str) -> list[tuple[str, str, str]]:
+    """Return every toolkit release-workflow reference as (workflow, pin, trailing comment)."""
     references = []
     for line in workflow.splitlines():
         stripped = line.lstrip()
-        if stripped.startswith(TOOLKIT_USES_MARKER):
-            reference = stripped[len(TOOLKIT_USES_MARKER) :].split()[0]
-            references.append((reference, line.partition("#")[2].strip()))
+        match = TOOLKIT_REFERENCE.match(stripped)
+        if match:
+            pin = stripped[match.end() :].split()[0]
+            references.append((match.group("name"), pin, line.partition("#")[2].strip()))
     return references
 
 
@@ -48,39 +50,38 @@ def references_toolkit_version(workflow: str, version: str) -> bool:
     references = toolkit_references(workflow)
     if not references:
         return False
-    return all(pins_toolkit_version(reference, comment, version) for reference, comment in references)
+    return all(pins_toolkit_version(reference, comment, version) for _, reference, comment in references)
 
 
 def with_toolkit_reference(workflow: str, replacement: str) -> str:
-    """Rewrite the toolkit reference in place, keeping the rest of the artifact intact."""
+    """Rewrite the pin of every toolkit reference in place, keeping the rest of the artifact intact."""
     lines = []
     for line in workflow.splitlines():
         stripped = line.lstrip()
-        if stripped.startswith(TOOLKIT_USES_MARKER):
+        match = TOOLKIT_REFERENCE.match(stripped)
+        if match:
             indent = line[: len(line) - len(stripped)]
-            line = f"{indent}{TOOLKIT_USES_MARKER}{replacement}"
+            line = f"{indent}{stripped[: match.end()]}{replacement}"
         lines.append(line)
     return "\n".join(lines) + "\n"
 
 
 class ReleaseConfigurationTests(unittest.TestCase):
-    def test_manifest_configuration_uses_standard_tag_format(self) -> None:
-        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    def test_release_settings_are_the_decided_ones(self) -> None:
+        answers = ANSWERS_PATH.read_text(encoding="utf-8")
+        module = MODULE_PATH.read_text(encoding="utf-8")
+        listed_types = "".join(f"  - {name}\n" for name in RELEASE_TYPES)
+        quoted_types = "".join(f'  - "{name}"\n' for name in RELEASE_TYPES)
 
-        self.assertEqual(config["release-type"], "simple")
-        self.assertFalse(config["include-component-in-tag"])
-        self.assertEqual(config["changelog-path"], "CHANGELOG.md")
-        self.assertEqual(
-            config["bootstrap-sha"],
-            "0d975dc74fbb44c39a5a087d21abab9226919cc2",
-        )
-        self.assertNotIn("changelog-sections", config)
-        self.assertEqual(config["packages"]["."]["package-name"], "skills")
-        # Assert the manifest shape, not a frozen version: release-please rewrites this
-        # value on every release, so a hard-coded number breaks the suite each time.
-        self.assertEqual(list(manifest), ["."])
-        self.assertRegex(manifest["."], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(answers, r"(?m)^release_flow: branch$")
+        self.assertRegex(answers, r"(?m)^release_bump_minor_pre_major: false$")
+        self.assertIn(f"release_types:\n{listed_types}release_version_files: []\n", answers)
+        self.assertRegex(module, r"(?m)^flow: branch$")
+        self.assertRegex(module, r"(?m)^bump_minor_pre_major: false$")
+        self.assertIn(f"release_types:\n{quoted_types}version_files: []\n", module)
+
+    def test_release_please_configuration_is_absent(self) -> None:
+        self.assertFalse(RELEASE_PLEASE_DIRECTORY.exists())
 
     def toolkit_version(self) -> str:
         answers = ANSWERS_PATH.read_text(encoding="utf-8")
@@ -95,18 +96,21 @@ class ReleaseConfigurationTests(unittest.TestCase):
         version = self.toolkit_version()
 
         self.assertEqual(
-            len(toolkit_references(workflow)),
-            1,
-            "release.yml must call the toolkit release-please workflow exactly once",
+            sorted(name for name, _, _ in toolkit_references(workflow)),
+            [
+                "release-back-merge.yml",
+                "release-branch.yml",
+                "release-branch.yml",
+                "release-guard.yml",
+                "release-tag.yml",
+            ],
+            "release.yml must call exactly the toolkit branch-flow release workflows",
         )
         self.assertTrue(
             references_toolkit_version(workflow, version),
             f"release.yml must reference the toolkit at {version}, as that tag or as a "
             "digest whose comment names it",
         )
-        self.assertIn("mode: manifest", workflow)
-        self.assertIn("config-file: .github/release-please/config.json", workflow)
-        self.assertIn("manifest-file: .github/release-please/manifest.json", workflow)
 
     def test_pin_contract_accepts_both_forms_the_toolkit_emits(self) -> None:
         # The probes are the committed artifact with only its pin rewritten, so they
@@ -143,7 +147,7 @@ class ReleaseConfigurationTests(unittest.TestCase):
     def test_pin_contract_requires_the_toolkit_release_workflow(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         version = self.toolkit_version()
-        unrelated = workflow.replace(TOOLKIT_RELEASE_WORKFLOW, "quokkify/other/.github/workflows/x.yml")
+        unrelated = workflow.replace(TOOLKIT_WORKFLOWS_PREFIX, "quokkify/other/.github/workflows/")
 
         self.assertEqual(toolkit_references(unrelated), [])
         self.assertFalse(references_toolkit_version(unrelated, version))
@@ -151,7 +155,7 @@ class ReleaseConfigurationTests(unittest.TestCase):
     def test_pin_contract_rejects_a_second_reference_on_a_weaker_pin(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         version = self.toolkit_version()
-        smuggled = f"{workflow}  second:\n    {TOOLKIT_USES_MARKER}main\n"
+        smuggled = f"{workflow}  second:\n    {TOOLKIT_USES_MARKER}release-tag.yml@main\n"
 
         self.assertTrue(references_toolkit_version(workflow, version))
         self.assertFalse(references_toolkit_version(smuggled, version))
