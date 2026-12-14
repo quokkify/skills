@@ -1,0 +1,1 @@
+{"id":"3501b06484d11482b762e1dc066cd1e9.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_bootstrap_installer.BootstrapInstallerTest#test_failing_npx_prints_warning_but_keeps_installed_files","name":"test_failing_npx_prints_warning_but_keeps_installed_files","status":"failed","testResultsByEnv":{"default":"77be53e84d1d935c01ff1143d577ff92"}}
