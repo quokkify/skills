@@ -1,6 +1,16 @@
 _commit: v4.6.0
 _src_path: https://github.com/quokkify/ci-kit.git
 module: release
-release_mode: manifest
 toolkit_version: v4.6.0
-release_flow: release-please
+release_flow: branch
+release_bump_minor_pre_major: false
+release_types:
+  - feat
+  - fix
+  - deps
+  - perf
+  - refactor
+  - revert
+  - chore
+release_version_files: []
+release_publish_workflow: ""

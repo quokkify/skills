@@ -19,14 +19,14 @@ This repository releases through the branch flow of the `quokkify/ci-kit` toolki
 
 The details of each step and the recovery procedures are in the "Releasing" chapter of the [toolkit reference](../ci-kit.md); they are not repeated here.
 
-A release is cut when there is at least one commit of type `feat`, `fix`, `deps`, `perf`, `refactor`, `revert`, or `chore` since the last tag, or a breaking change. The version follows Conventional Commits, with `bump_minor_pre_major` set to `false`:
+A `Release` run finds something to release when there is at least one commit of type `feat`, `fix`, `deps`, `perf`, `refactor`, `revert`, or `chore` since the last tag, or a breaking change. The version follows Conventional Commits, with `bump_minor_pre_major` set to `false`:
 
 - a breaking change (`!` after the type, or a `BREAKING CHANGE:` footer) produces a major release, including below `1.0.0`;
 - `feat(scope): ...` produces a minor release;
 - every other releasable type produces a patch release;
-- `docs`, `ci`, `build`, and `test` do not create a release by themselves.
+- `docs`, `ci`, `build`, `test`, and `style` do not create a release by themselves.
 
-The `PR Title` workflow enforces the title format before merge; it skips release and back-merge pull requests opened from this repository. When squash merging, verify the final commit title in GitHub because the release reads merged commit history rather than the pull request body.
+The `PR Title` workflow enforces the title format before merge; it skips release and back-merge pull requests opened from this repository. When squash merging, verify the final commit title in GitHub: the release reads the squash commit's title for the version bump, and the pull request's title and body for the notes.
 
 `scripts/sync-shared-skills.sh` installs from `main`, so a merged change reaches installed copies with the next release.
 
