@@ -1,0 +1,1 @@
+{"id":"37243620a34b8d284fa2197bf02f2dc4.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_shared_adapter_hooks.SharedAdapterHookTests#test_pre_commit_checks_staged_changes_and_honors_opt_out","name":"test_pre_commit_checks_staged_changes_and_honors_opt_out","status":"passed","testResultsByEnv":{"default":"a2f034e842364d72a9c5c1f98418e779"}}
