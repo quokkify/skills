@@ -46,6 +46,17 @@ Compare externally meaningful properties, not necessarily byte-identical impleme
 
 A mock is not useful if it silently exposes a different contract from the real adapter.
 
+### Reference-Implementation Parity
+
+When the change reimplements or replaces an existing tool's behavior (a port, a migration off a third-party action or service, a compatibility layer):
+
+- Treat the specification's statements about the reference as hypotheses. The reference at a pinned version is the oracle.
+- Build the differential harness before the tasks that depend on the ported rules are called done. Drive the reference and the new code with the same generated inputs: a cross product of the dimensions the specification names, plus one set for each disagreement found.
+- On a disagreement, decide explicitly: follow the reference, or diverge on purpose. Record the decision with what it costs if wrong, and amend the specification. Do not adjust an expectation silently.
+- Add a replay of real recorded history as a second oracle. Generated cases cover only the features someone listed. Each mismatch is fixed or entered in an exclusion list with a category and a reason, and the test fails on an exclusion that no longer mismatches.
+- Capture the history once and commit it as a fixture, so the test never calls the forge. Check the remaining API budget before a capture.
+- Keep recorded inputs free of personal data, and store verbatim third-party text so that repository-wide scanners do not read it as project content.
+
 ### API And Data-Shape Contracts
 
 Test the consumer-visible schema at the boundary. Include required, optional, nullable, and absent-field behavior. Avoid fixes that mask incomplete queries or adapters with broad selection, unsafe casts, or default values unless that is the intended contract.
