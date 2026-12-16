@@ -86,6 +86,9 @@ If two recovery cycles fail to reduce uncertainty, stop broad retries and escala
 | Rate limit | retry storm or missing backoff | count attempts and timing; honor provider guidance |
 | Conflicting diffs | parallel ownership overlap or stale branch | inspect worktrees, branch heads, and current diff |
 | Context quality degrades | repeated logs/plans or task drift | restate objective and compact evidence into a handoff |
+| Delegated agent returns nothing | its final message arrives only when the parent's turn yields; the brief named no report file; it is still working | read the report or marker file the brief required; if there is none, yield once before deciding it stalled |
+
+Give every delegated brief a report file and a completion marker to write, and gate on the file. A wait loop inside the parent's own turn cannot see a final message, so silence there is not evidence that the delegate stalled.
 
 ## Failure Packet
 
