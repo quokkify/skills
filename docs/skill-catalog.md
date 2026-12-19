@@ -42,6 +42,7 @@ Every entry below is stored once at `skills/<category>/<name>/SKILL.md` and can 
 
 ## devops
 
+- [`ansible-playbooks-and-roles`](../skills/devops/ansible-playbooks-and-roles/SKILL.md) — write, review, run, and debug Ansible playbooks, roles, and inventory on the pinned ansible-core line.
 - [`linux-storage-maintenance`](../skills/devops/linux-storage-maintenance/SKILL.md) — diagnose disk pressure and reclaim space conservatively.
 - [`vps-reverse-proxy-operations`](../skills/devops/vps-reverse-proxy-operations/SKILL.md) — configure and audit public HTTPS reverse proxies on a VPS.
 
