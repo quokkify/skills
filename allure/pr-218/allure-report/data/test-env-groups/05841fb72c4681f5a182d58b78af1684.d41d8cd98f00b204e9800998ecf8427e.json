@@ -1,0 +1,1 @@
+{"id":"05841fb72c4681f5a182d58b78af1684.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_ansible_playbooks_and_roles.AnsiblePlaybooksAndRolesTests#test_unchanged_files_match_their_recorded_checksum","name":"test_unchanged_files_match_their_recorded_checksum","status":"passed","testResultsByEnv":{"default":"4d18c2cb87c30469d3243b23f3138521"}}
