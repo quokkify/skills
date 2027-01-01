@@ -105,6 +105,25 @@ class SharedAdapterHookTests(unittest.TestCase):
                 self.assertEqual(decision["decision"], "block")
                 self.assertTrue(decision["reason"])
 
+    def test_completion_gate_ignores_a_dotted_build_property(self) -> None:
+        # Regression guard: a property such as maven.test.skip is not a test marker.
+        cases = {
+            "building.md": "Run `mvn -Dmaven.test.skip=true verify` to build without tests.\n",
+            "pom.xml": "<maven.test.skip>true</maven.test.skip>\n",
+            "build.properties": "project.it.only=false\n",
+        }
+        for filename, content in cases.items():
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as temporary:
+                repository = Path(temporary) / "repository"
+                repository.mkdir()
+                self.initialize_repository(repository)
+                (repository / filename).write_text(content, encoding="utf-8")
+
+                result = self.run_gate(repository, {"hook_event_name": "Stop", "cwd": str(repository)})
+
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
     def test_completion_gate_fails_open_without_a_python_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary) / "repository"

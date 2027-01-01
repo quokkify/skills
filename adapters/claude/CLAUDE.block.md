@@ -29,7 +29,10 @@ The shared base is runtime-neutral. These points are specific to this runtime.
   implementers and fixes, and `code-reviewer` for reviewers. The skill's prompt template replaces
   the agent's default task, including its report format. Map the skill's model tiers to
   `haiku` (cheap), `sonnet` (standard), and `opus` (most capable), and pass the model explicitly.
-  Outside the chain, use `explore` for ad-hoc codebase search.
+  Outside the chain, use `explore` for ad-hoc codebase search. When the run-time roster does not
+  offer a named type, tell the user once, dispatch the general-purpose agent with the skill's
+  prompt template and an explicit model, and continue. Do not rebuild the missing agent's default
+  prompt from memory.
 - **oh-my-claudecode workflows are opt-in.** `plan`, `ralplan`, `deep-interview`, `execute`,
   `review`, `verify`, `autopilot`, `ralph`, `team`, and `ultragoal` run only when the user types
   the workflow's slash command or asks for it by name. A trigger keyword that the hook detects in

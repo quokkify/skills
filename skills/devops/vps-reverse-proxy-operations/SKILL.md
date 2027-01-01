@@ -120,6 +120,7 @@ ports:
 - **Caddy may bind UDP 443 for HTTP/3.** If the requirement is strictly only TCP 80/443, or another approved transport must avoid UDP/443 conflicts, explicitly disable HTTP/3 in the Caddy global options with `servers { protocols h1 h2 }` after validating the installed Caddy version supports it.
 - **Do not silently edit app env/secrets.** Use an approved access-controlled backup process before changing public origins or callbacks. If approval for an env write times out or is denied, stop and report what remains rather than retrying via another path.
 - **Agent/API sidecars may remain public.** Check every helper listener bound to `0.0.0.0:<port>`. Do not close it blindly because it may power gateway or application integrations; report it as a hardening finding and recommend restricting it to localhost, an intended container subnet, or trusted source addresses when public access is unnecessary. If containers still need `host.docker.internal:<port>`, prefer a narrow firewall rule over changing the bind address; see `references/restrict-sidecar-api-ports.md`.
+- **A free port may already be claimed as an upstream.** Before choosing a host port for a new service, search existing site configs for upstream targets (`grep -rn "reverse_proxy\|proxy_pass" <proxy-config-dir>`), not only `ss -ltn`. A site whose backend is currently down still points at its port; a new service bound there would be served under that site's domain.
 
 ## Verification checklist
 
@@ -128,6 +129,7 @@ ports:
 - [ ] `80/tcp` and `443/tcp` owned by reverse proxy.
 - [ ] Existing services and containers not unintentionally restarted or exposed.
 - [ ] App listens on localhost or internal Docker network, not public `0.0.0.0`.
+- [ ] New upstream port is absent from existing site configs.
 - [ ] Databases/Redis/queues not publicly published.
 - [ ] Proxy config validates and service reload succeeds.
 - [ ] HTTP redirects to HTTPS.

@@ -73,7 +73,8 @@ class ReleaseConfigurationTests(unittest.TestCase):
         listed_types = "".join(f"  - {name}\n" for name in RELEASE_TYPES)
         quoted_types = "".join(f'  - "{name}"\n' for name in RELEASE_TYPES)
 
-        self.assertRegex(answers, r"(?m)^release_flow: branch$")
+        # ci-kit 5 has one release flow and no longer records the answer; an older template records "branch".
+        self.assertNotRegex(answers, r"(?m)^release_(?:flow|mode):(?! branch$)")
         self.assertRegex(answers, r"(?m)^release_bump_minor_pre_major: false$")
         self.assertIn(f"release_types:\n{listed_types}release_version_files: []\n", answers)
         self.assertRegex(module, r"(?m)^flow: branch$")
