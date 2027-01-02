@@ -32,6 +32,7 @@ User action:
 Expected final state:
 Expected external side effects:
 Forbidden final states or side effects:
+Ways the interaction ends without committing:
 ```
 
 A label such as "Save" or "Delete" is not enough. Determine whether success means a persisted server result, local confirmation, navigation, queued work, or another observable outcome.
@@ -110,6 +111,20 @@ The UI mutates before external success but failure, timeout, retry, or navigatio
 
 Rapid input, event bubbling, retries, or rerenders invoke the transition more than once and produce duplicate requests or invalid state.
 
+### Pointer Gesture Mis-sampling
+
+A gesture that commits on release (drag and drop, drag to reorder or delete, a control that is both clickable and draggable, a double click that acts) reads the pointer differently from how the input arrived. It passes tests that send one event per frame and still commits the wrong action:
+
+- Several events land between two renders: press, move and release in one frame, or two whole clicks that the toolkit reports as one.
+- The target is taken from where the pointer is at the end of the frame, not from the position carried by the release event.
+- The release is lost (the pointer left the window, focus changed), the gesture stays held, and the next unrelated press or click commits it.
+- The pointer is let go outside the window or on a surface that is neither a target nor a cancel zone, and that counts as a target.
+- One release is reported as both a click and the end of a drag, or the release that ended a drag is counted as a click on the target below.
+- The dragged thing is identified by its position at release, and something else has come to that position meanwhile.
+- A worn button bounces: an extra press and release follow the real one and repeat or undo the action.
+
+Identify the dragged thing by a stable identity captured at the press. Read the commit position from the release event. Treat a new press while a gesture is held as proof that its release was lost: end the gesture and commit nothing. Read the toolkit's source for when a click-and-drag control starts a drag and whether that release still counts as a click, then decide which one wins.
+
 ## Verify The Hypothesis
 
 Prefer the smallest discriminating check:
@@ -122,6 +137,8 @@ Prefer the smallest discriminating check:
 - browser automation for the actual interaction, paired with state-independent observable assertions.
 
 A test should fail before the fix when practical and assert the final contract, not only that each helper was called.
+
+For gestures that commit on release, drive the test with raw input events rather than a helper that sends one event per frame. Cover several events in one frame: release then move, press then move, two clicks, and a bounce at the end of a drag. Cover a lost release followed by a new press, a release outside the window, and every way the contract says the gesture ends without committing. Then remove each guard in turn and confirm that some test fails; a guard no test can see is not verified.
 
 For races, cover at least both completion orders and cancellation/unmount when relevant. For optimistic updates, cover success, rejection, timeout, and repeated activation when those states are possible.
 
@@ -158,3 +175,4 @@ Report uncertainty when runtime ordering or an external boundary has not been ob
 - The finding identifies the exact conflict, missing transition, or unresolved uncertainty.
 - The proposed fix is bounded and does not rely on broad state resets.
 - Regression evidence covers final observable state and relevant failure ordering.
+- For a gesture that commits on release, every way it ends without committing and every multi-event frame has a test.
