@@ -26,6 +26,7 @@ Every entry below is stored once at `skills/<category>/<name>/SKILL.md` and can 
 - [`mr-description`](../skills/repository/mr-description/SKILL.md) — write or rewrite a short GitLab MR description, checked by a rubric and a cold reader, improved from the author's edits.
 - [`mr-glab-review`](../skills/repository/mr-glab-review/SKILL.md) — review a GitLab MR with the reviewer item by item and publish approved, friendly comments in one batch.
 - [`secure-git-checkout-operations`](../skills/repository/secure-git-checkout-operations/SKILL.md) — safely update long-lived Git checkouts consumed by automation.
+- [`clean-merge-audit`](../skills/repository/clean-merge-audit/SKILL.md) — find what git merged without a conflict but got wrong when parallel branches are joined.
 - [`codebase-onboarding`](../skills/repository/codebase-onboarding/SKILL.md) — map an unfamiliar repository's architecture, entry points, conventions, data flow, and safe verification commands.
 - [`pull-request-authoring`](../skills/repository/pull-request-authoring/SKILL.md) — write PR titles and bodies that double as user-facing release notes.
 
