@@ -1,0 +1,1 @@
+{"id":"56419f65f41dfd5bcb701e0dda6ff6fe.d41d8cd98f00b204e9800998ecf8427e","fullName":"tests.test_clean_merge_audit.CleanMergeAuditTests#test_a_line_that_only_moved_or_was_indented_is_not_lost","name":"test_a_line_that_only_moved_or_was_indented_is_not_lost","status":"passed","testResultsByEnv":{"default":"26b5cf71f90ba06b6dfd0e9e871dcff6"}}
